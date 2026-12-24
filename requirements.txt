@@ -4,7 +4,6 @@ openpyxl
 pandas
 pydantic>=2
 pytz
-retry
 toml
 twine
 watchdog

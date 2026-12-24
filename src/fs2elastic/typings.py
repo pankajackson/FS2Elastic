@@ -1,15 +1,14 @@
 import os
 from typing import Annotated
 from pathlib import Path
-from pydantic import BaseModel, Field, HttpUrl, AfterValidator
+from pydantic import BaseModel, BeforeValidator, Field, HttpUrl
 
 
-# The line `HttpUrlString = Annotated[HttpUrl, AfterValidator(str)]` is defining a type alias
-# `HttpUrlString` using Python's `Annotated` feature from the `typing` module. It is specifying that
-# `HttpUrlString` is a string that should be validated as an HTTP URL using the `HttpUrl` type from
-# the `pydantic` library. Additionally, it is applying a custom validator `AfterValidator(str)` which
-# ensures that the string is a valid HTTP URL after converting it to a string.
-HttpUrlString = Annotated[HttpUrl, AfterValidator(str)]
+def _validate_http_url(value: str) -> str:
+    return str(HttpUrl(value))
+
+
+HttpUrlString = Annotated[str, BeforeValidator(_validate_http_url)]
 
 # define variable `fs2elastic_home` that represents the home directory path for a application
 fs2elastic_home = Path.home() / ".fs2elastic"
@@ -37,6 +36,7 @@ class ESConfig(BaseModel):
     es_username: str = "elastic"
     es_password: str = ""
     es_timeout: int = Field(default=300, gt=0)
+    es_max_retries: int = Field(default=3, ge=0)
     es_index_prefix: str = "fs2elastic-"
     es_ssl_ca: Path | None = None
     es_verify_certs: bool = False

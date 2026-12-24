@@ -8,7 +8,7 @@ import uuid
 import logging
 import datetime
 from logging.handlers import RotatingFileHandler
-from watchdog.observers import Observer
+from watchdog.observers.polling import PollingObserver
 from watchdog.events import FileSystemEventHandler, FileSystemEvent, FileCreatedEvent
 import argparse
 from importlib.metadata import version as pkg_version
@@ -17,7 +17,7 @@ from fs2elastic.dataset_processor import DatasetProcessor
 from fs2elastic.es_handler import get_es_connection
 from fs2elastic.typings import Config
 
-_observer: Observer | None = None
+_observer: PollingObserver | None = None
 
 
 def get_version() -> str:
@@ -171,6 +171,9 @@ def get_or_update_file_cache(
             file_cache = {}
     except FileNotFoundError:
         file_cache = {}
+    except (json.JSONDecodeError, OSError) as error:
+        logging.warning(f"Could not read file cache {file_cache_path}: {error}")
+        file_cache = {}
     if event:
         if file_hash is None:
             with open(event.src_path, "rb") as source:
@@ -222,7 +225,7 @@ class FSHandler(FileSystemEventHandler):
         ):
             try:
                 with open(event.src_path, "rb") as source:
-                    file_hash = hashlib.md5(source.read()).hexdigest()
+                    file_hash = hashlib.sha256(source.read()).hexdigest()
                 with self.cache_lock:
                     if self.file_cache.get(event.src_path) == file_hash:
                         logging.info(f"Skipping unchanged file {event.src_path}")
@@ -257,6 +260,12 @@ class FSHandler(FileSystemEventHandler):
         """
         self.process_event(event=event)
 
+    def on_moved(self, event) -> None:
+        """Editors commonly save by moving a completed temporary file into place."""
+        if event.is_directory:
+            return
+        self.process_event(event=FileCreatedEvent(event.dest_path))
+
 
 def start_sync(config: Config) -> None:
     """
@@ -271,7 +280,9 @@ def start_sync(config: Config) -> None:
     """
     global _observer
     event_handler = FSHandler(config)
-    observer = Observer()
+    # Polling works on network and mounted filesystems that do not reliably
+    # forward native inotify/FSEvents notifications (common with NAS mounts).
+    observer = PollingObserver(timeout=1)
     _observer = observer
     observer.schedule(event_handler, path=config.dataset_source_dir, recursive=True)
     observer.start()

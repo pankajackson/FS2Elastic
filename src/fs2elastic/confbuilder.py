@@ -128,6 +128,7 @@ def toml_conf_reader(config_file_path: str) -> Config:
         es_username=get_value_of("es_username", config_file_path),
         es_password=get_value_of("es_password", config_file_path),
         es_timeout=get_value_of("es_timeout", config_file_path),
+        es_max_retries=int(get_value_of("es_max_retries", config_file_path)),
         es_index_prefix=get_value_of("es_index_prefix", config_file_path),
         es_ssl_ca=(Path(get_value_of("es_ssl_ca", config_file_path)).expanduser() if get_value_of("es_ssl_ca", config_file_path) else None),
         es_verify_certs=get_value_of("es_verify_certs", config_file_path),
