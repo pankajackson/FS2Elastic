@@ -1,21 +1,23 @@
 import os
 import pathlib
 import hashlib
+import threading
 import time
 import json
-import fnmatch
 import uuid
 import logging
 import datetime
 from logging.handlers import RotatingFileHandler
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileSystemEvent
+from watchdog.observers.polling import PollingObserver
+from watchdog.events import FileSystemEventHandler, FileSystemEvent, FileCreatedEvent
 import argparse
-import pkg_resources
+from importlib.metadata import version as pkg_version
 from fs2elastic.confbuilder import get_config
 from fs2elastic.dataset_processor import DatasetProcessor
 from fs2elastic.es_handler import get_es_connection
 from fs2elastic.typings import Config
+
+_observer: PollingObserver | None = None
 
 
 def get_version() -> str:
@@ -24,7 +26,10 @@ def get_version() -> str:
     :return: The `get_version` function is returning the version of the package "fs2elastic" using
     `pkg_resources.get_distribution("fs2elastic").version`.
     """
-    return pkg_resources.get_distribution("fs2elastic").version
+    try:
+        return pkg_version("fs2elastic")
+    except Exception:
+        return "unknown"
 
 
 # Configure logging
@@ -47,8 +52,12 @@ def init_logger(log_file_path: str, log_max_size: int, log_backup_count: int):
     the `log_backup
     :type log_backup_count: int
     """
+    os.makedirs(os.path.dirname(os.path.abspath(log_file_path)), exist_ok=True)
     logger = logging.getLogger("")
     logger.setLevel(logging.INFO)
+    for handler in logger.handlers:
+        if isinstance(handler, RotatingFileHandler) and handler.baseFilename == os.path.abspath(log_file_path):
+            return
     file_handler = RotatingFileHandler(
         log_file_path, maxBytes=log_max_size, backupCount=log_backup_count
     )
@@ -82,9 +91,17 @@ def is_file_extensions_supported(
     does not match any of the supported extensions.
     """
     """Check if the file matches any supported extensions."""
-    path = pathlib.PurePosixPath(path).relative_to(source_dir)
+    try:
+        candidate = pathlib.Path(path).resolve()
+        root = pathlib.Path(source_dir).resolve()
+        candidate.relative_to(root)
+    except (ValueError, OSError):
+        return False
+    if not candidate.is_file():
+        return False
+    suffix = candidate.suffix.lower().lstrip(".")
     for extension in supported_file_extensions:
-        if fnmatch.fnmatch(path, f"*.{extension}"):
+        if suffix == extension.lower().lstrip("."):
             return True
     return False
 
@@ -107,8 +124,8 @@ def process_event(config: Config, event: FileSystemEvent) -> bool:
     :return: The function `process_event` is returning a boolean value - `True` if the event processing
     is successful and `False` if an exception occurs during processing.
     """
+    event_id = uuid.uuid4().hex
     try:
-        event_id = uuid.uuid4().hex
         ds_processor = DatasetProcessor(
             source_file=event.src_path, config=config, event_id=event_id
         )
@@ -122,12 +139,13 @@ def process_event(config: Config, event: FileSystemEvent) -> bool:
         )
         return True
     except Exception as e:
-        logging.error(f"SYNC_FAILED: {event_id} {event.src_path}.")
-        logging.error(f"An unexpected error occurred: {e}")
+        logging.exception(f"SYNC_FAILED: {event_id} {event.src_path}: {e}")
         return False
 
 
-def get_or_update_file_cache(config: Config, event: FileSystemEvent | None = None):
+def get_or_update_file_cache(
+    config: Config, event: FileSystemEvent | None = None, file_hash: str | None = None
+):
     """
     The function `get_or_update_file_cache` creates or updates a file cache stored in a JSON file based
     on a given event.
@@ -145,16 +163,26 @@ def get_or_update_file_cache(config: Config, event: FileSystemEvent | None = Non
     with the hash of the file if an event is provided.
     """
     file_cache_path = os.path.join(config.app_home, "file_cache.json")
-    if not os.path.exists(file_cache_path):
-        with open(file_cache_path, "w") as f:
-            f.write("{}")
-    with open(file_cache_path, "r") as f:
-        file_cache = json.load(f)
+    os.makedirs(config.app_home, exist_ok=True)
+    try:
+        with open(file_cache_path, "r", encoding="utf-8") as f:
+            file_cache = json.load(f)
+        if not isinstance(file_cache, dict):
+            file_cache = {}
+    except FileNotFoundError:
+        file_cache = {}
+    except (json.JSONDecodeError, OSError) as error:
+        logging.warning(f"Could not read file cache {file_cache_path}: {error}")
+        file_cache = {}
     if event:
-        file_hash = hashlib.md5(open(event.src_path, "rb").read()).hexdigest()
+        if file_hash is None:
+            with open(event.src_path, "rb") as source:
+                file_hash = hashlib.sha256(source.read()).hexdigest()
         file_cache[event.src_path] = file_hash
-        with open(file_cache_path, "w") as f:
+        temporary_path = f"{file_cache_path}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as f:
             json.dump(file_cache, f, indent=4)
+        os.replace(temporary_path, file_cache_path)
     return file_cache
 
 
@@ -173,6 +201,7 @@ class FSHandler(FileSystemEventHandler):
         """
         self.file_cache = get_or_update_file_cache(config=config)
         self.config = config
+        self.cache_lock = threading.Lock()
         super().__init__()
 
     def process_event(self, event: FileSystemEvent) -> None:
@@ -194,14 +223,20 @@ class FSHandler(FileSystemEventHandler):
             source_dir=self.config.dataset_source_dir,
             supported_file_extensions=self.config.dataset_supported_file_extensions,
         ):
-            file_hash = hashlib.md5(open(event.src_path, "rb").read()).hexdigest()
-            if self.file_cache.get(event.src_path) == file_hash:
-                logging.info(f"Skipping event for {event.src_path}")
-                return
-            if process_event(config=self.config, event=event):
-                self.file_cache = get_or_update_file_cache(
-                    config=self.config, event=event
-                )
+            try:
+                with open(event.src_path, "rb") as source:
+                    file_hash = hashlib.sha256(source.read()).hexdigest()
+                with self.cache_lock:
+                    if self.file_cache.get(event.src_path) == file_hash:
+                        logging.info(f"Skipping unchanged file {event.src_path}")
+                        return
+                    if process_event(config=self.config, event=event):
+                        self.file_cache = get_or_update_file_cache(
+                            config=self.config, event=event, file_hash=file_hash
+                        )
+            except FileNotFoundError:
+                # Editors often emit an event after replacing or removing a file.
+                logging.info(f"File disappeared before it could be synced: {event.src_path}")
 
     def on_created(self, event: FileSystemEvent) -> None:
         """
@@ -225,6 +260,12 @@ class FSHandler(FileSystemEventHandler):
         """
         self.process_event(event=event)
 
+    def on_moved(self, event) -> None:
+        """Editors commonly save by moving a completed temporary file into place."""
+        if event.is_directory:
+            return
+        self.process_event(event=FileCreatedEvent(event.dest_path))
+
 
 def start_sync(config: Config) -> None:
     """
@@ -237,26 +278,43 @@ def start_sync(config: Config) -> None:
     monitored for changes
     :type config: Config
     """
+    global _observer
     event_handler = FSHandler(config)
-    observer = Observer()
+    # Polling works on network and mounted filesystems that do not reliably
+    # forward native inotify/FSEvents notifications (common with NAS mounts).
+    observer = PollingObserver(timeout=1)
+    _observer = observer
     observer.schedule(event_handler, path=config.dataset_source_dir, recursive=True)
     observer.start()
 
     try:
+        # Watchdog only reports changes after it starts; process existing files at startup.
+        for root, _, filenames in os.walk(config.dataset_source_dir):
+            for filename in filenames:
+                path = os.path.join(root, filename)
+                if is_file_extensions_supported(
+                    path,
+                    config.dataset_source_dir,
+                    config.dataset_supported_file_extensions,
+                ):
+                    event_handler.process_event(FileCreatedEvent(path))
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
+        pass
+    finally:
         observer.stop()
-    observer.join()
+        observer.join()
+        _observer = None
 
 
 def stop_sync():
     """
     The function `stop_sync` creates an observer object, stops it, and then waits for it to finish.
     """
-    observer = Observer()
-    observer.stop()
-    observer.join()
+    if _observer is not None:
+        _observer.stop()
+        _observer.join()
 
 
 def main():
@@ -285,6 +343,7 @@ def main():
     args = parser.parse_args()
     if args.version:
         print(f"fs2elastic: {get_version()}")
+        return
     else:
         config = get_config(args.config) if args.config else get_config()
         try:
@@ -294,11 +353,15 @@ def main():
                 log_backup_count=config.log_backup_count,
             )
 
-            logging.info(get_es_connection(config).info())
+            es_client = get_es_connection(config)
+            try:
+                logging.info(es_client.info())
+            finally:
+                es_client.close()
             start_sync(config)
         except Exception as e:
             logging.error(f"Error connecting to the remote host: {e}")
-            raise Exception(f"Error connecting to the remote host: {e}")
+            raise SystemExit(1) from e
 
 
 if __name__ == "__main__":

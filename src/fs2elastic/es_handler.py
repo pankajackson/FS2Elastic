@@ -1,6 +1,6 @@
 from elasticsearch import Elasticsearch, helpers
 from fs2elastic.typings import Config
-from retry import retry
+import time
 
 
 def get_es_connection(config: Config) -> Elasticsearch:
@@ -26,8 +26,7 @@ def get_es_connection(config: Config) -> Elasticsearch:
     return es_client
 
 
-@retry(tries=10, delay=1, backoff=2, max_delay=10)
-def put_es_bulk(config: Config, actions) -> None:
+def put_es_bulk(config: Config, actions, es_client=None) -> int:
     """
     The `put_es_bulk` function send bulk actions to Elasticsearch with specified parameters with retry functionality.
 
@@ -40,5 +39,26 @@ def put_es_bulk(config: Config, actions) -> None:
     Elasticsearch, such as indexing, updating, or deleting a document. These actions are typically
     formatted as dictionaries following the Elasticsearch
     """
-    es_client = get_es_connection(config)
-    helpers.bulk(client=es_client, actions=actions)
+    # Keep actions reusable because a failed bulk request may have already sent
+    # some items; replaying the same IDs is safe and completes the chunk.
+    actions = list(actions)
+    last_error = None
+    attempts = config.es_max_retries + 1
+    for attempt in range(1, attempts + 1):
+        owns_client = es_client is None
+        client = get_es_connection(config) if owns_client else es_client
+        try:
+            helpers.bulk(client=client, actions=actions)
+            return attempt - 1
+        except Exception as error:
+            last_error = error
+        finally:
+            if owns_client:
+                client.close()
+
+        if attempt < attempts:
+            time.sleep(min(2 ** (attempt - 1), 10))
+
+    raise RuntimeError(
+        f"Elasticsearch bulk indexing failed after {attempts} attempt(s): {last_error}"
+    ) from last_error
