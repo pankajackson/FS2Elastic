@@ -4,28 +4,27 @@ Python based CLI for Syncing File System based Data (CSV file etc.) to Elasticse
 
 ![alt text](https://github.com/pankajackson/FS2Elastic/blob/develop/docs/diagrams/FS2Elastic.png?raw=true)
 
-### Features
+## Features
 
 - Real time csv file to Elasticsearch dataset syncing
 - Configurable with custom config file
 
-### Installation
+## Installation
 
 ```bash
 pip install fs2elastic
 ```
 
-### Configuration
+## Configuration
 
-configuration file present at `~/.fs2elastic/fs2elastic.conf`.
+On first run, FS2Elastic creates `~/.fs2elastic/fs2elastic.conf` with default settings. Edit it to set the dataset directory and Elasticsearch credentials before starting the sync.
 
-- please create configuration file if not present.
-- replace values with correct values
-- remove configs that does not require
+- The configured directory is scanned at startup and watched for new or changed supported files.
+- Environment variables named `FS2ES_` followed by the uppercase setting name override file values (for example, `FS2ES_ES_PASSWORD`).
 
-#### default configuration:
+### Default configuration
 
-```bash
+```toml
 [AppConfig]
 app_home = "/home/john/.fs2elastic"
 app_config_file_path = "/home/john/.fs2elastic/fs2elastic.conf"
@@ -52,34 +51,34 @@ log_max_size = 10485760
 log_backup_count = 5
 ```
 
-### Usage
+## Usage
 
-#### with Default config file
+### With the default config file
 
 ```bash
 fs2elastic
 ```
 
-#### with Custom config file
+### With a custom config file
 
 ```bash
 fs2elastic -c <config file path>
 eg: fs2elastic -c ~/Documents/fs2elastic_custom_config.conf
 ```
 
-##### Help
+#### Help
 
 ```bash
 fs2elastic -h
 ```
 
-##### Version
+#### Version
 
 ```bash
 fs2elastic -v
 ```
 
-#### Use as a system service
+### Use as a system service
 
 `NOTE: Required sudo permission`
 
@@ -161,8 +160,8 @@ sudo systemctl status fs2elastic
 ```
 
 ```bash
-# check logs
-sudo tail -f /var/log/fs2elastic.log
+# check logs (path configured by log_file_path)
+sudo tail -f /home/john/.fs2elastic/fs2elastic.log
 ```
 
 ```bash
@@ -177,13 +176,13 @@ sudo rm /etc/systemd/system/fs2elastic.service
 
 ```
 
-### Uninstall
+## Uninstall
 
 ```bash
 pip uninstall fs2elastic
 ```
 
-### Who do I talk to?
+## Who do I talk to?
 
 - Repo owner or admin
 - Other community or team contact

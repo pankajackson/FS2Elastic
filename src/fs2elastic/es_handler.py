@@ -41,4 +41,7 @@ def put_es_bulk(config: Config, actions) -> None:
     formatted as dictionaries following the Elasticsearch
     """
     es_client = get_es_connection(config)
-    helpers.bulk(client=es_client, actions=actions)
+    try:
+        helpers.bulk(client=es_client, actions=actions)
+    finally:
+        es_client.close()

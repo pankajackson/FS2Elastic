@@ -1,11 +1,12 @@
-import os, string, re, math
+import os
+import re
+import hashlib
 import pandas as pd
 from typing import Any, Generator
-from threading import current_thread
 import logging
 from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
 import pytz
-from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
 from fs2elastic.es_handler import put_es_bulk
 from fs2elastic.typings import Config
 
@@ -41,15 +42,26 @@ class DatasetProcessor:
                 os.path.getmtime(source_file), tz=pytz.UTC
             ),
             "source_path": source_file,
-            "index": f"{self.config.es_index_prefix}{str(re.sub('['+re.escape(string.punctuation)+']', '',source_file)).replace(' ', '')}".lower(),
+            "index": self._index_name(),
         }
+
+    def _index_name(self) -> str:
+        # Preserve the established per-file index name for existing deployments.
+        # Sanitize unusual Unicode/path characters and cap the name length.
+        suffix = re.sub(r"[^a-z0-9_-]", "", self.source_file.lower())
+        prefix = re.sub(r"[^a-z0-9_-]", "", self.config.es_index_prefix.lower())
+        name = f"{prefix}{suffix}".lstrip("-_")
+        if len(name) > 255:
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()[:16]
+            name = f"{name[:238]}-{digest}"
+        return name
 
     def df(self) -> pd.DataFrame:
         """
         This function reads a file into a pandas DataFrame based on its file extension and performs some
         data cleaning operations.
         """
-        match os.path.splitext(self.source_file)[-1]:
+        match os.path.splitext(self.source_file)[-1].lower():
             case ".csv":
                 df = pd.read_csv(self.source_file)
             case ".xlsx" | ".xls":
@@ -62,8 +74,8 @@ class DatasetProcessor:
                 )
                 return pd.DataFrame()
         df.columns = df.columns.str.strip()
-        df.fillna("", inplace=True)
-        df["record_id"] = df.index
+        df = df.fillna("")
+        df["record_id"] = df.index.astype(str)
         return df
 
     def record_to_es_bulk_action(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -105,25 +117,11 @@ class DatasetProcessor:
         batches generated based on a certain criteria or constraint
         :type max_batch_count: int
         """
-        df_length = self.df().shape[0]
-        batch_count = math.ceil(
-            df_length
-            / (self.config.dataset_chunk_size * self.config.dataset_threads_per_worker)
-        )
-        if batch_count > max_batch_count:
-            batch_count = max_batch_count
-        logging.info(
-            f"{self.event_id}: Dataset processing proceeding in {batch_count} batch(es) "
-        )
-        batch_size = df_length // batch_count
-        extra_records = df_length % batch_count
-
-        for i in range(batch_count):
-            yield self.df()[
-                i * batch_size
-                + min(i, extra_records) : (i + 1) * batch_size
-                + min(i + 1, extra_records)
-            ]
+        # max_batch_count is retained for compatibility; chunk size bounds memory
+        # sent to Elasticsearch and the dataframe is loaded only once by the caller.
+        data_frame = self._data_frame
+        for start in range(0, len(data_frame), self.config.dataset_chunk_size):
+            yield data_frame.iloc[start : start + self.config.dataset_chunk_size]
 
     def __generate_chunks(
         self, data_frame: pd.DataFrame
@@ -137,12 +135,8 @@ class DatasetProcessor:
         chunks one by one using a generator
         :type data_frame: pd.DataFrame
         """
-        for i in range(
-            0,
-            data_frame.shape[0],
-            self.config.dataset_chunk_size,
-        ):
-            yield data_frame[i : i + self.config.dataset_chunk_size]
+        for i in range(0, data_frame.shape[0], self.config.dataset_chunk_size):
+            yield data_frame.iloc[i : i + self.config.dataset_chunk_size]
 
     def process_chunk(self, chunk: pd.DataFrame) -> None:
         """
@@ -155,17 +149,10 @@ class DatasetProcessor:
         `put_es_bulk` function. If
         :type chunk: pd.DataFrame
         """
-        try:
-            put_es_bulk(
-                config=self.config,
-                actions=map(
-                    self.record_to_es_bulk_action, chunk.to_dict(orient="records")
-                ),
-            )
-        except Exception as e:
-            logging.error(
-                f"{self.event_id}: Error Pushing Chunk {current_thread().name}: {e}"
-            )
+        put_es_bulk(
+            config=self.config,
+            actions=map(self.record_to_es_bulk_action, chunk.to_dict(orient="records")),
+        )
 
     def process_batch(self, data_frame_batch: pd.DataFrame, batch_id: int) -> None:
         """
@@ -179,41 +166,29 @@ class DatasetProcessor:
         batch and can be helpful for tracking and logging purposes during batch processing
         :type batch_id: int
         """
-        with ThreadPoolExecutor(
-            max_workers=self.config.dataset_threads_per_worker,
-            thread_name_prefix=f"{os.getpid()}:{batch_id}",
-        ) as executor:
-            for chunk_id, chunk in enumerate(self.__generate_chunks(data_frame_batch)):
-                if chunk.empty:
-                    break
-                else:
-                    try:
-                        executor.submit(self.process_chunk, chunk)
-                    except Exception as e:
-                        logging.error(
-                            f"{self.event_id}: Error Requesting Chunk {chunk_id + 1}: {e}"
-                        )
+        for chunk_id, chunk in enumerate(self.__generate_chunks(data_frame_batch), 1):
+            self.process_chunk(chunk)
 
     def process_dataframe(self):
         """
         The `process_dataframe` function uses a `ProcessPoolExecutor` to process batches of data in
         parallel.
         """
-        with ProcessPoolExecutor(
-            max_workers=self.config.dataset_max_workers
-        ) as executor:
-            for batch_id, batch in enumerate(
-                self.__generate_batches(max_batch_count=self.config.dataset_max_workers)
-            ):
-                if batch.empty:
-                    break
-                else:
-                    try:
-                        executor.submit(self.process_batch, batch, batch_id)
-                    except Exception as e:
-                        logging.error(
-                            f"{self.event_id}: Error Requesting Batch {batch_id + 1}: {e}"
-                        )
+        self._data_frame = self.df()
+        if self._data_frame.empty:
+            logging.info(f"{self.event_id}: Dataset is empty; nothing to sync")
+            return
+        logging.info(f"{self.event_id}: Syncing {len(self._data_frame)} records")
+        max_workers = self.config.dataset_max_workers * self.config.dataset_threads_per_worker
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [
+                executor.submit(self.process_chunk, chunk)
+                for chunk in self.__generate_chunks(self._data_frame)
+            ]
+            # Calling result surfaces bulk failures so the watcher does not mark
+            # a partially synced file as complete.
+            for future in futures:
+                future.result()
 
     def es_sync(self):
         """

@@ -18,6 +18,16 @@ defaults = {
 }
 
 
+def _toml_compatible(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {key: _toml_compatible(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_toml_compatible(item) for item in value]
+    return value
+
+
 def conf_initializer(config_file_path: str) -> str:
     """
     The function `conf_initializer` creates a configuration file with default settings if it does not
@@ -29,16 +39,17 @@ def conf_initializer(config_file_path: str) -> str:
     :return: The function `conf_initializer` is returning the `config_file_path` variable, which is a
     string representing the path to the configuration file that was either created or already existed.
     """
+    config_file_path = os.path.abspath(os.path.expanduser(config_file_path))
     if not os.path.exists(config_file_path):
-        file = open(config_file_path, "w")
+        os.makedirs(os.path.dirname(config_file_path), exist_ok=True)
         config = {
             "AppConfig": {**defaults["AppConfig"]},
             "DatasetConfig": {**defaults["DatasetConfig"]},
             "ESConfig": {**defaults["ESConfig"]},
             "LogConfig": {**defaults["LogConfig"]},
         }
-        toml.dump(config, file)
-        file.close()
+        with open(config_file_path, "w", encoding="utf-8") as file:
+            toml.dump(_toml_compatible(config), file)
         print(f"Please configure config file {config_file_path}")
     return config_file_path
 
@@ -63,30 +74,28 @@ def get_value_of(key: str, config_file_path):
     (`toml_config`) and returns the value associated with that key. If the key
     """
     # Read configuration from  ~/.fs2elastic/fs2elastic.conf
-    with open(config_file_path, "r") as f:
+    with open(config_file_path, "r", encoding="utf-8") as f:
         toml_config = toml.load(f)
+    section = {
+        "app_": "AppConfig",
+        "dataset_": "DatasetConfig",
+        "es_": "ESConfig",
+        "log_": "LogConfig",
+    }
     if key.startswith("app_"):
-        try:
-            return os.getenv(f"FS2ES_{key.upper()}", toml_config["AppConfig"][key])
-        except KeyError:
-            return defaults["AppConfig"][key]
+        section_name = section["app_"]
     elif key.startswith("dataset_"):
-        try:
-            return os.getenv(f"FS2ES_{key.upper()}", toml_config["DatasetConfig"][key])
-        except KeyError:
-            return defaults["DatasetConfig"][key]
+        section_name = section["dataset_"]
     elif key.startswith("es_"):
-        try:
-            return os.getenv(f"FS2ES_{key.upper()}", toml_config["ESConfig"][key])
-        except KeyError:
-            return defaults["ESConfig"][key]
+        section_name = section["es_"]
     elif key.startswith("log_"):
-        try:
-            return os.getenv(f"FS2ES_{key.upper()}", toml_config["LogConfig"][key])
-        except KeyError:
-            return defaults["LogConfig"][key]
+        section_name = section["log_"]
     else:
         raise ValueError(f"Unknown Key {key}")
+    environment_value = os.getenv(f"FS2ES_{key.upper()}")
+    if environment_value is not None:
+        return environment_value
+    return toml_config.get(section_name, {}).get(key, defaults[section_name][key])
 
 
 def toml_conf_reader(config_file_path: str) -> Config:
@@ -104,9 +113,9 @@ def toml_conf_reader(config_file_path: str) -> Config:
     """
 
     config = Config(
-        app_home=Path(get_value_of("app_home", config_file_path)),
-        app_config_file_path=get_value_of("app_config_file_path", config_file_path),
-        dataset_source_dir=Path(get_value_of("dataset_source_dir", config_file_path)),
+        app_home=Path(get_value_of("app_home", config_file_path)).expanduser(),
+        app_config_file_path=Path(get_value_of("app_config_file_path", config_file_path)).expanduser(),
+        dataset_source_dir=Path(get_value_of("dataset_source_dir", config_file_path)).expanduser(),
         dataset_supported_file_extensions=get_value_of(
             "dataset_supported_file_extensions", config_file_path
         ),
@@ -120,9 +129,9 @@ def toml_conf_reader(config_file_path: str) -> Config:
         es_password=get_value_of("es_password", config_file_path),
         es_timeout=get_value_of("es_timeout", config_file_path),
         es_index_prefix=get_value_of("es_index_prefix", config_file_path),
-        es_ssl_ca=get_value_of("es_ssl_ca", config_file_path),
+        es_ssl_ca=(Path(get_value_of("es_ssl_ca", config_file_path)).expanduser() if get_value_of("es_ssl_ca", config_file_path) else None),
         es_verify_certs=get_value_of("es_verify_certs", config_file_path),
-        log_file_path=get_value_of("log_file_path", config_file_path),
+        log_file_path=Path(get_value_of("log_file_path", config_file_path)).expanduser(),
         log_max_size=int(
             get_value_of("log_max_size", config_file_path),
         ),
@@ -147,6 +156,9 @@ def get_config(
     :return: The function `get_config` is returning the result of calling `toml_conf_reader` with the
     argument `conf_initializer(config_file_path)`.
     """
-    if not os.path.exists(defaults["AppConfig"]["app_home"]):
-        os.makedirs(defaults["AppConfig"]["app_home"])
-    return toml_conf_reader(conf_initializer(config_file_path))
+    config_path = conf_initializer(os.path.expanduser(str(config_file_path)))
+    config = toml_conf_reader(config_path)
+    config.app_home.mkdir(parents=True, exist_ok=True)
+    config.dataset_source_dir = config.dataset_source_dir.expanduser().resolve()
+    config.log_file_path.parent.mkdir(parents=True, exist_ok=True)
+    return config
