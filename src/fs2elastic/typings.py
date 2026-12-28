@@ -26,6 +26,7 @@ class DatasetConfig(BaseModel):
     dataset_source_dir: Path = Path.home()
     dataset_supported_file_extensions: list[str] = ["csv", "xlsx", "xls", "json"]
     dataset_record_id_column: str = ""
+    dataset_record_id_columns: dict[str, str] = Field(default_factory=dict)
     dataset_max_workers: int = Field(default=1, gt=0)
     dataset_threads_per_worker: int = Field(default=10, gt=0)
     dataset_chunk_size: int = Field(default=200, gt=0)

@@ -33,6 +33,9 @@ app_config_file_path = "/home/john/.fs2elastic/fs2elastic.conf"
 dataset_source_dir = "/home/john/csv_data_set"
 dataset_supported_file_extensions = [ "csv", "xlsx", "xls", "json"]
 dataset_record_id_column = ""
+# Optional per-file ID columns; patterns match paths relative to dataset_source_dir.
+# More specific matching patterns take precedence. Use "*" as a catch-all instead of dataset_record_id_column.
+# dataset_record_id_columns = { "customers/*.csv" = "customer_id", "orders/*.csv" = "order_id" }
 dataset_max_workers = 1
 dataset_threads_per_worker = 10
 dataset_chunk_size = 200
@@ -56,7 +59,16 @@ log_backup_count = 5
 ### Dataset processing settings
 
 - `dataset_chunk_size` is the number of rows in one Elasticsearch bulk upload.
-- `dataset_record_id_column` optionally names a unique column used to identify rows across edits, inserts, and reordering. Leave it empty to use the row position as the ID.
+- `dataset_record_id_column` optionally names a unique ID column used for every file unless a per-file mapping matches.
+- `dataset_record_id_columns` optionally maps filename patterns to ID columns. Patterns match each file's path relative to `dataset_source_dir`; the most specific matching pattern wins, and `"*"` can be the catch-all. For example:
+
+  ```toml
+  [DatasetConfig.dataset_record_id_columns]
+  "customers/*.csv" = "customer_id"
+  "orders/*.csv" = "order_id"
+  ```
+
+  If no mapping matches, FS2Elastic uses `dataset_record_id_column` as the fallback. If all files use the same ID column, set the global column and leave the mapping empty. If you want mappings to cover every file, add `"*" = "id"` and leave the global column empty.
 - `dataset_threads_per_worker` is the maximum number of chunks uploaded concurrently by each process.
 - `dataset_max_workers` is the maximum number of processes running concurrently. Each process handles one process batch of up to `dataset_threads_per_worker` chunks; additional process batches wait for a process to become available.
 
@@ -81,7 +93,7 @@ fs2elastic -c <config file path>
 eg: fs2elastic -c ~/Documents/fs2elastic_custom_config.conf
 ```
 
-To also delete Elasticsearch documents when rows are removed from a watched file, start FS2Elastic with `--delete-removed-records`. This requires `dataset_record_id_column` to name a stable unique column. The option is off by default. Removing a dataset file itself does not delete its Elasticsearch index.
+To also delete Elasticsearch documents when rows are removed from a watched file, start FS2Elastic with `--delete-removed-records`. Each file must resolve to a stable, unique ID column through `dataset_record_id_columns` or the fallback `dataset_record_id_column`. If there is no matching column, or its values are empty or duplicated, FS2Elastic logs a warning and skips deletion for that file while continuing normal sync. The option is off by default. Removing a dataset file itself does not delete its Elasticsearch index.
 
 ```bash
 fs2elastic --delete-removed-records

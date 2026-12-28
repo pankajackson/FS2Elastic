@@ -1,4 +1,5 @@
 import hashlib
+import fnmatch
 import json
 import logging
 import multiprocessing
@@ -129,6 +130,8 @@ class DatasetProcessor:
         self.event_id = event_id
         self.previous_row_hashes = previous_row_hashes or {}
         self.delete_removed_records = delete_removed_records
+        self.record_id_column = self._resolve_record_id_column()
+        self.record_id_column_valid = False
         self.row_hashes: dict[str, str] = {}
         self.meta = {
             "created_at": datetime.fromtimestamp(os.path.getctime(source_file), tz=pytz.UTC),
@@ -147,6 +150,35 @@ class DatasetProcessor:
             name = f"{name[:238]}-{digest}"
         return name
 
+    def _resolve_record_id_column(self) -> str:
+        relative_path = os.path.relpath(
+            os.path.abspath(self.source_file),
+            os.path.abspath(self.config.dataset_source_dir),
+        ).replace(os.sep, "/")
+        matches = [
+            (pattern, column)
+            for pattern, column in self.config.dataset_record_id_columns.items()
+            if fnmatch.fnmatchcase(relative_path, pattern)
+        ]
+        if matches:
+            # Prefer the pattern with the most literal characters; ties prefer
+            # the longer pattern. This lets `*` serve as a clear catch-all.
+            pattern, column = max(
+                matches,
+                key=lambda item: (
+                    sum(char not in "*?[]" for char in item[0]),
+                    len(item[0]),
+                ),
+            )
+            if column.strip():
+                return column.strip()
+            logging.warning(
+                "%s: ID column mapping for path pattern %r is empty; falling back to dataset_record_id_column",
+                self.event_id,
+                pattern,
+            )
+        return self.config.dataset_record_id_column.strip()
+
     def df(self) -> pd.DataFrame:
         match os.path.splitext(self.source_file)[-1].lower():
             case ".csv":
@@ -159,17 +191,33 @@ class DatasetProcessor:
                 raise ValueError(f"Unsupported file type: {os.path.splitext(self.source_file)[-1]}")
         df.columns = df.columns.str.strip()
         df = df.fillna("")
-        id_column = self.config.dataset_record_id_column.strip()
+        id_column = self.record_id_column
         if id_column:
             if id_column not in df.columns:
-                raise ValueError(f"Configured row ID column {id_column!r} was not found")
-            ids = df[id_column].astype(str)
-            if ids.str.strip().eq("").any():
-                raise ValueError(f"Configured row ID column {id_column!r} contains empty values")
-            if ids.duplicated().any():
-                raise ValueError(f"Configured row ID column {id_column!r} must be unique")
-            df["record_id"] = ids
+                logging.warning(
+                    "%s: Configured row ID column %r was not found; using row positions and skipping removed-row deletion for this file",
+                    self.event_id,
+                    id_column,
+                )
+                df["record_id"] = df.index.astype(str)
+            else:
+                ids = df[id_column].astype(str)
+                if ids.str.strip().eq("").any() or ids.duplicated().any():
+                    logging.warning(
+                        "%s: Configured row ID column %r has empty or duplicate values; using row positions and skipping removed-row deletion for this file",
+                        self.event_id,
+                        id_column,
+                    )
+                    df["record_id"] = df.index.astype(str)
+                else:
+                    df["record_id"] = ids
+                    self.record_id_column_valid = True
         else:
+            if self.delete_removed_records:
+                logging.warning(
+                    "%s: No dataset_record_id_column or matching dataset_record_id_columns mapping is configured; removed-row deletion is skipped for this file",
+                    self.event_id,
+                )
             df["record_id"] = df.index.astype(str)
         return df
 
@@ -214,13 +262,8 @@ class DatasetProcessor:
             if self.previous_row_hashes.get(record["record_id"])
             != self.row_hashes[record["record_id"]]
         ]
-        if self.delete_removed_records and not self.config.dataset_record_id_column.strip():
-            raise ValueError(
-                "Deleting removed Elasticsearch records requires dataset_record_id_column "
-                "to be set to a stable unique column"
-            )
         removed_record_ids = []
-        if self.delete_removed_records:
+        if self.delete_removed_records and self.record_id_column_valid:
             removed_record_ids = sorted(
                 set(self.previous_row_hashes) - set(self.row_hashes)
             )

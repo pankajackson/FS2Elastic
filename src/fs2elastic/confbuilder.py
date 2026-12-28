@@ -120,6 +120,7 @@ def toml_conf_reader(config_file_path: str) -> Config:
             "dataset_supported_file_extensions", config_file_path
         ),
         dataset_record_id_column=get_value_of("dataset_record_id_column", config_file_path),
+        dataset_record_id_columns=get_value_of("dataset_record_id_columns", config_file_path),
         dataset_max_workers=get_value_of("dataset_max_workers", config_file_path),
         dataset_threads_per_worker=get_value_of(
             "dataset_threads_per_worker", config_file_path

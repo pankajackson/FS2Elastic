@@ -282,11 +282,6 @@ def start_sync(config: Config, delete_removed_records: bool = False) -> None:
     :type config: Config
     """
     global _observer
-    if delete_removed_records and not config.dataset_record_id_column.strip():
-        raise ValueError(
-            "--delete-removed-records requires dataset_record_id_column to be set "
-            "to a stable unique column"
-        )
     event_handler = FSHandler(config, delete_removed_records=delete_removed_records)
     # Polling works on network and mounted filesystems that do not reliably
     # forward native inotify/FSEvents notifications (common with NAS mounts).
@@ -366,11 +361,6 @@ def main():
         return
     else:
         config = get_config(args.config) if args.config else get_config()
-        if args.delete_removed_records and not config.dataset_record_id_column.strip():
-            parser.error(
-                "--delete-removed-records requires dataset_record_id_column to be set "
-                "to a stable unique column in the config"
-            )
         try:
             init_logger(
                 log_file_path=config.log_file_path,
