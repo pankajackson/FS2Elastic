@@ -116,6 +116,7 @@ def process_event(
     event: FileSystemEvent,
     previous_row_hashes: dict[str, str] | None = None,
     delete_removed_records: bool = False,
+    created_at: str | None = None,
 ) -> dict[str, str] | None:
     """
     The function `process_event` processes a file system event by syncing data to Elasticsearch and
@@ -141,6 +142,7 @@ def process_event(
             event_id=event_id,
             previous_row_hashes=previous_row_hashes,
             delete_removed_records=delete_removed_records,
+            created_at=created_at,
         )
         logging.info(f"SYNC_STARTED: {event_id} {event.src_path}.")
         start_time = datetime.datetime.now()
@@ -203,10 +205,12 @@ class FSHandler(FileSystemEventHandler):
                         cached_file_hash = entry.get("file_hash")
                         previous_row_hashes = entry.get("row_hashes", {})
                         row_cache_valid = entry.get("row_cache_valid", False)
+                        created_at = entry.get("created_at")
                     else:
                         cached_file_hash = None
                         previous_row_hashes = {}
                         row_cache_valid = False
+                        created_at = None
                     if (
                         row_cache_valid
                         and cached_file_hash == file_hash
@@ -222,20 +226,35 @@ class FSHandler(FileSystemEventHandler):
                             event_id=uuid.uuid4().hex,
                         )
                         row_hashes = processor.current_row_hashes()
+                        created_at = created_at or datetime.datetime.now(
+                            datetime.timezone.utc
+                        ).isoformat()
                         update_file_cache_entry(
-                            self.config, event.src_path, file_hash, row_hashes
+                            self.config,
+                            event.src_path,
+                            file_hash,
+                            row_hashes,
+                            created_at=created_at,
                         )
                         logging.info(f"Initialized row cache for {event.src_path}")
                         return
+                    created_at = created_at or datetime.datetime.now(
+                        datetime.timezone.utc
+                    ).isoformat()
                     row_hashes = process_event(
                         config=self.config,
                         event=event,
                         previous_row_hashes=previous_row_hashes,
                         delete_removed_records=self.delete_removed_records,
+                        created_at=created_at,
                     )
                     if row_hashes is not None:
                         update_file_cache_entry(
-                            self.config, event.src_path, file_hash, row_hashes
+                            self.config,
+                            event.src_path,
+                            file_hash,
+                            row_hashes,
+                            created_at=created_at,
                         )
             except FileNotFoundError:
                 # Editors often emit an event after replacing or removing a file.

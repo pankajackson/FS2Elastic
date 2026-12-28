@@ -27,9 +27,15 @@ def initialize_file_cache(config: Config) -> None:
             """CREATE TABLE IF NOT EXISTS file_state (
                 file_path TEXT PRIMARY KEY,
                 file_hash TEXT NOT NULL,
-                row_cache_valid INTEGER NOT NULL DEFAULT 0
+                row_cache_valid INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT
             )"""
         )
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(file_state)")
+        }
+        if "created_at" not in columns:
+            connection.execute("ALTER TABLE file_state ADD COLUMN created_at TEXT")
         connection.execute(
             """CREATE TABLE IF NOT EXISTS row_hashes (
                 file_path TEXT NOT NULL,
@@ -104,7 +110,7 @@ def get_file_cache_entry(config: Config, file_path: str) -> dict[str, Any] | Non
     connection = sqlite3.connect(_file_cache_db_path(config), timeout=30)
     try:
         file_state = connection.execute(
-            "SELECT file_hash, row_cache_valid FROM file_state WHERE file_path = ?",
+            "SELECT file_hash, row_cache_valid, created_at FROM file_state WHERE file_path = ?",
             (file_path,),
         ).fetchone()
         if file_state is None:
@@ -118,6 +124,7 @@ def get_file_cache_entry(config: Config, file_path: str) -> dict[str, Any] | Non
         return {
             "file_hash": file_state[0],
             "row_cache_valid": bool(file_state[1]),
+            "created_at": file_state[2],
             "row_hashes": row_hashes,
         }
     finally:
@@ -129,17 +136,19 @@ def update_file_cache_entry(
     file_path: str,
     file_hash: str,
     row_hashes: dict[str, str],
+    created_at: str | None = None,
 ) -> None:
     connection = sqlite3.connect(_file_cache_db_path(config), timeout=30)
     try:
         with connection:
             connection.execute(
-                """INSERT INTO file_state(file_path, file_hash, row_cache_valid)
-                   VALUES (?, ?, 1)
+                """INSERT INTO file_state(file_path, file_hash, row_cache_valid, created_at)
+                   VALUES (?, ?, 1, ?)
                    ON CONFLICT(file_path) DO UPDATE SET
                        file_hash = excluded.file_hash,
-                       row_cache_valid = 1""",
-                (file_path, file_hash),
+                       row_cache_valid = 1,
+                       created_at = COALESCE(file_state.created_at, excluded.created_at)""",
+                (file_path, file_hash, created_at),
             )
             connection.executemany(
                 """INSERT INTO row_hashes(file_path, record_id, row_hash)

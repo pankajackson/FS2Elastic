@@ -124,6 +124,7 @@ class DatasetProcessor:
         event_id: str,
         previous_row_hashes: dict[str, str] | None = None,
         delete_removed_records: bool = False,
+        created_at: str | None = None,
     ) -> None:
         self.source_file = source_file
         self.config = config
@@ -133,8 +134,13 @@ class DatasetProcessor:
         self.record_id_column = self._resolve_record_id_column()
         self.record_id_column_valid = False
         self.row_hashes: dict[str, str] = {}
+        stable_created_at = (
+            datetime.fromisoformat(created_at)
+            if created_at
+            else datetime.now(tz=pytz.UTC)
+        )
         self.meta = {
-            "created_at": datetime.fromtimestamp(os.path.getctime(source_file), tz=pytz.UTC),
+            "created_at": stable_created_at,
             "modified_at": datetime.fromtimestamp(os.path.getmtime(source_file), tz=pytz.UTC),
             "source_path": source_file,
             "index": self._index_name(),
