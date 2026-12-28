@@ -64,6 +64,8 @@ For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 proces
 
 When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Only those documents get a new `@timestamp` and `fs2e_meta.modified_at`; unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set it to a stable unique column such as `customer_id` to avoid that. Choose this ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletions do not currently delete the corresponding Elasticsearch documents.
 
+The row cache is stored in `~/.fs2elastic/file_cache.sqlite3`. Existing `file_cache.json` data is imported automatically on first startup.
+
 ## Usage
 
 ### With the default config file

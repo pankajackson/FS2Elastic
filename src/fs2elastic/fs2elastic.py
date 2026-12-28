@@ -3,7 +3,6 @@ import pathlib
 import hashlib
 import threading
 import time
-import json
 import uuid
 import logging
 import datetime
@@ -13,6 +12,11 @@ from watchdog.events import FileSystemEventHandler, FileSystemEvent, FileCreated
 import argparse
 from importlib.metadata import version as pkg_version
 from fs2elastic.confbuilder import get_config
+from fs2elastic.cache_handler import (
+    get_file_cache_entry,
+    initialize_file_cache,
+    update_file_cache_entry,
+)
 from fs2elastic.dataset_processor import DatasetProcessor
 from fs2elastic.es_handler import get_es_connection
 from fs2elastic.typings import Config
@@ -149,55 +153,6 @@ def process_event(
         return None
 
 
-def get_or_update_file_cache(
-    config: Config,
-    event: FileSystemEvent | None = None,
-    file_hash: str | None = None,
-    row_hashes: dict[str, str] | None = None,
-):
-    """
-    The function `get_or_update_file_cache` creates or updates a file cache stored in a JSON file based
-    on a given event.
-
-    :param config: The `config` parameter is an object that contains configuration settings for the
-    application. It likely includes information such as the application's home directory and other
-    settings needed for the application to run
-    :type config: Config
-    :param event: The `event` parameter in the `get_or_update_file_cache` function is of type
-    `FileSystemEvent | None`. This means it can either be a `FileSystemEvent` object or `None`. The
-    function uses this parameter to update the file cache with the hash of the file referenced by the
-    event
-    :type event: FileSystemEvent | None
-    :return: The function `get_or_update_file_cache` returns the file cache dictionary after updating it
-    with the hash of the file if an event is provided.
-    """
-    file_cache_path = os.path.join(config.app_home, "file_cache.json")
-    os.makedirs(config.app_home, exist_ok=True)
-    try:
-        with open(file_cache_path, "r", encoding="utf-8") as f:
-            file_cache = json.load(f)
-        if not isinstance(file_cache, dict):
-            file_cache = {}
-    except FileNotFoundError:
-        file_cache = {}
-    except (json.JSONDecodeError, OSError) as error:
-        logging.warning(f"Could not read file cache {file_cache_path}: {error}")
-        file_cache = {}
-    if event:
-        if file_hash is None:
-            with open(event.src_path, "rb") as source:
-                file_hash = hashlib.sha256(source.read()).hexdigest()
-        file_cache[event.src_path] = {
-            "file_hash": file_hash,
-            "row_hashes": row_hashes or {},
-        }
-        temporary_path = f"{file_cache_path}.tmp"
-        with open(temporary_path, "w", encoding="utf-8") as f:
-            json.dump(file_cache, f, separators=(",", ":"))
-        os.replace(temporary_path, file_cache_path)
-    return file_cache
-
-
 # The `FSHandler` class is a subclass of `FileSystemEventHandler` that processes file system events
 # for supported file extensions and updates a file cache accordingly.
 class FSHandler(FileSystemEventHandler):
@@ -211,7 +166,7 @@ class FSHandler(FileSystemEventHandler):
         settings or parameters that are needed for the functionality of the class
         :type config: Config
         """
-        self.file_cache = get_or_update_file_cache(config=config)
+        initialize_file_cache(config)
         self.config = config
         self.cache_lock = threading.Lock()
         super().__init__()
@@ -239,26 +194,22 @@ class FSHandler(FileSystemEventHandler):
                 with open(event.src_path, "rb") as source:
                     file_hash = hashlib.sha256(source.read()).hexdigest()
                 with self.cache_lock:
-                    entry = self.file_cache.get(event.src_path)
-                    if isinstance(entry, dict):
+                    entry = get_file_cache_entry(self.config, event.src_path)
+                    if entry is not None:
                         cached_file_hash = entry.get("file_hash")
                         previous_row_hashes = entry.get("row_hashes", {})
-                        row_cache_valid = isinstance(previous_row_hashes, dict)
+                        row_cache_valid = entry.get("row_cache_valid", False)
                     else:
-                        # Older cache versions stored only a whole-file hash.
-                        # Row-level hashes are initialized below when needed.
-                        cached_file_hash = entry
+                        cached_file_hash = None
                         previous_row_hashes = {}
                         row_cache_valid = False
-                    if not isinstance(previous_row_hashes, dict):
-                        previous_row_hashes = {}
                     if (
                         row_cache_valid
                         and cached_file_hash == file_hash
                     ):
                         logging.info(f"Skipping unchanged file {event.src_path}")
                         return
-                    if isinstance(entry, str) and cached_file_hash == file_hash:
+                    if entry is not None and not row_cache_valid and cached_file_hash == file_hash:
                         # Upgrade the legacy whole-file cache without re-uploading
                         # content already synced by the previous cache version.
                         processor = DatasetProcessor(
@@ -267,11 +218,8 @@ class FSHandler(FileSystemEventHandler):
                             event_id=uuid.uuid4().hex,
                         )
                         row_hashes = processor.current_row_hashes()
-                        self.file_cache = get_or_update_file_cache(
-                            config=self.config,
-                            event=event,
-                            file_hash=file_hash,
-                            row_hashes=row_hashes,
+                        update_file_cache_entry(
+                            self.config, event.src_path, file_hash, row_hashes
                         )
                         logging.info(f"Initialized row cache for {event.src_path}")
                         return
@@ -281,11 +229,8 @@ class FSHandler(FileSystemEventHandler):
                         previous_row_hashes=previous_row_hashes,
                     )
                     if row_hashes is not None:
-                        self.file_cache = get_or_update_file_cache(
-                            config=self.config,
-                            event=event,
-                            file_hash=file_hash,
-                            row_hashes=row_hashes,
+                        update_file_cache_entry(
+                            self.config, event.src_path, file_hash, row_hashes
                         )
             except FileNotFoundError:
                 # Editors often emit an event after replacing or removing a file.
