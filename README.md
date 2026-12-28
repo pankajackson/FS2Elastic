@@ -62,7 +62,7 @@ log_backup_count = 5
 
 For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 processes, FS2Elastic creates 177 chunks, groups them into 36 process batches, and runs at most 2 process batches at once. That allows up to 10 chunk uploads at a time, across 18 process waves.
 
-When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Only those documents get a new `@timestamp` and `fs2e_meta.modified_at`; unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set it to a stable unique column such as `customer_id` to avoid that. Choose this ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletions do not currently delete the corresponding Elasticsearch documents.
+When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Only those documents get a new `@timestamp` and `fs2e_meta.modified_at`; unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set it to a stable unique column such as `customer_id` to avoid that. Choose this ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletion from Elasticsearch is disabled by default and can be enabled with `--delete-removed-records`.
 
 The row cache is stored in `~/.fs2elastic/file_cache.sqlite3`. Existing `file_cache.json` data is imported automatically on first startup.
 
@@ -80,6 +80,20 @@ fs2elastic
 fs2elastic -c <config file path>
 eg: fs2elastic -c ~/Documents/fs2elastic_custom_config.conf
 ```
+
+To also delete Elasticsearch documents when rows are removed from a watched file, start FS2Elastic with `--delete-removed-records`. This requires `dataset_record_id_column` to name a stable unique column. The option is off by default. Removing a dataset file itself does not delete its Elasticsearch index.
+
+```bash
+fs2elastic --delete-removed-records
+```
+
+To clear the local cache and re-index all rows currently present in the configured dataset directory, use `--reset-cache`:
+
+```bash
+fs2elastic --reset-cache
+```
+
+This does not delete Elasticsearch documents for rows missing from source files. It cannot be combined with `--delete-removed-records`, because resetting removes the prior row IDs needed to identify those deletions.
 
 #### Help
 

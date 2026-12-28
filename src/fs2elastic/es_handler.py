@@ -26,7 +26,9 @@ def get_es_connection(config: Config) -> Elasticsearch:
     return es_client
 
 
-def put_es_bulk(config: Config, actions, es_client=None) -> int:
+def put_es_bulk(
+    config: Config, actions, es_client=None, ignore_missing_deletes: bool = False
+) -> int:
     """
     The `put_es_bulk` function send bulk actions to Elasticsearch with specified parameters with retry functionality.
 
@@ -48,7 +50,10 @@ def put_es_bulk(config: Config, actions, es_client=None) -> int:
         owns_client = es_client is None
         client = get_es_connection(config) if owns_client else es_client
         try:
-            helpers.bulk(client=client, actions=actions)
+            if ignore_missing_deletes:
+                helpers.bulk(client=client, actions=actions, ignore_status=(404,))
+            else:
+                helpers.bulk(client=client, actions=actions)
             return attempt - 1
         except Exception as error:
             last_error = error

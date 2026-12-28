@@ -74,9 +74,21 @@ def _normalize_hash_value(value: Any) -> Any:
 def _process_chunk(
     config: Config,
     meta: dict[str, Any],
-    records: list[dict[str, Any]],
+    chunk_type: str,
+    records: list[Any],
     es_client,
 ) -> int:
+    if chunk_type == "delete":
+        actions = [
+            {"_op_type": "delete", "_index": meta["index"], "_id": record_id}
+            for record_id in records
+        ]
+        return put_es_bulk(
+            config=config,
+            actions=actions,
+            es_client=es_client,
+            ignore_missing_deletes=True,
+        )
     actions = [_record_to_action(record, meta) for record in records]
     return put_es_bulk(config=config, actions=actions, es_client=es_client)
 
@@ -84,7 +96,7 @@ def _process_chunk(
 def _process_batch(
     config: Config,
     meta: dict[str, Any],
-    chunks: list[list[dict[str, Any]]],
+    chunks: list[tuple[str, list[Any]]],
     batch_id: int,
 ) -> int:
     """Process up to one chunk per thread in this process-level batch."""
@@ -95,8 +107,8 @@ def _process_batch(
             thread_name_prefix=f"fs2elastic-batch-{batch_id}",
         ) as executor:
             futures = [
-                executor.submit(_process_chunk, config, meta, chunk, es_client)
-                for chunk in chunks
+                executor.submit(_process_chunk, config, meta, chunk_type, chunk, es_client)
+                for chunk_type, chunk in chunks
             ]
             return sum(future.result() for future in as_completed(futures))
     finally:
@@ -110,11 +122,13 @@ class DatasetProcessor:
         config: Config,
         event_id: str,
         previous_row_hashes: dict[str, str] | None = None,
+        delete_removed_records: bool = False,
     ) -> None:
         self.source_file = source_file
         self.config = config
         self.event_id = event_id
         self.previous_row_hashes = previous_row_hashes or {}
+        self.delete_removed_records = delete_removed_records
         self.row_hashes: dict[str, str] = {}
         self.meta = {
             "created_at": datetime.fromtimestamp(os.path.getctime(source_file), tz=pytz.UTC),
@@ -179,7 +193,7 @@ class DatasetProcessor:
     def process_batch(self, data_frame_batch: pd.DataFrame, batch_id: int) -> None:
         records = data_frame_batch.to_dict(orient="records")
         chunks = [
-            records[start : start + self.config.dataset_chunk_size]
+            ("index", records[start : start + self.config.dataset_chunk_size])
             for start in range(0, len(records), self.config.dataset_chunk_size)
         ]
         for offset in range(0, len(chunks), self.config.dataset_threads_per_worker):
@@ -200,29 +214,44 @@ class DatasetProcessor:
             if self.previous_row_hashes.get(record["record_id"])
             != self.row_hashes[record["record_id"]]
         ]
-        if data_frame.empty:
+        if self.delete_removed_records and not self.config.dataset_record_id_column.strip():
+            raise ValueError(
+                "Deleting removed Elasticsearch records requires dataset_record_id_column "
+                "to be set to a stable unique column"
+            )
+        removed_record_ids = []
+        if self.delete_removed_records:
+            removed_record_ids = sorted(
+                set(self.previous_row_hashes) - set(self.row_hashes)
+            )
+        if data_frame.empty and not removed_record_ids:
             logging.info("%s: Dataset is empty; nothing to sync", self.event_id)
             return self.row_hashes
 
-        if not changed_records:
+        if not changed_records and not removed_record_ids:
             logging.info("%s: File changed but no row content changed", self.event_id)
             return self.row_hashes
 
-        chunks = [
-            changed_records[start : start + self.config.dataset_chunk_size]
+        work_chunks = [
+            ("index", changed_records[start : start + self.config.dataset_chunk_size])
             for start in range(0, len(changed_records), self.config.dataset_chunk_size)
         ]
+        work_chunks.extend(
+            ("delete", removed_record_ids[start : start + self.config.dataset_chunk_size])
+            for start in range(0, len(removed_record_ids), self.config.dataset_chunk_size)
+        )
         process_batches = [
-            chunks[start : start + self.config.dataset_threads_per_worker]
-            for start in range(0, len(chunks), self.config.dataset_threads_per_worker)
+            work_chunks[start : start + self.config.dataset_threads_per_worker]
+            for start in range(0, len(work_chunks), self.config.dataset_threads_per_worker)
         ]
         process_count = min(self.config.dataset_max_workers, len(process_batches))
         logging.info(
-            "%s: Syncing %s changed row(s) out of %s as %s chunk(s) across %s process batch(es); up to %s process(es) and %s thread(s) per process (%s concurrent chunk(s))",
+            "%s: Syncing %s changed row(s) and deleting %s removed row(s) out of %s as %s chunk(s) across %s process batch(es); up to %s process(es) and %s thread(s) per process (%s concurrent chunk(s))",
             self.event_id,
             len(changed_records),
+            len(removed_record_ids),
             len(records),
-            len(chunks),
+            len(work_chunks),
             len(process_batches),
             process_count,
             self.config.dataset_threads_per_worker,

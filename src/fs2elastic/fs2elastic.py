@@ -15,6 +15,7 @@ from fs2elastic.confbuilder import get_config
 from fs2elastic.cache_handler import (
     get_file_cache_entry,
     initialize_file_cache,
+    reset_file_cache,
     update_file_cache_entry,
 )
 from fs2elastic.dataset_processor import DatasetProcessor
@@ -114,6 +115,7 @@ def process_event(
     config: Config,
     event: FileSystemEvent,
     previous_row_hashes: dict[str, str] | None = None,
+    delete_removed_records: bool = False,
 ) -> dict[str, str] | None:
     """
     The function `process_event` processes a file system event by syncing data to Elasticsearch and
@@ -138,6 +140,7 @@ def process_event(
             config=config,
             event_id=event_id,
             previous_row_hashes=previous_row_hashes,
+            delete_removed_records=delete_removed_records,
         )
         logging.info(f"SYNC_STARTED: {event_id} {event.src_path}.")
         start_time = datetime.datetime.now()
@@ -157,7 +160,7 @@ def process_event(
 # for supported file extensions and updates a file cache accordingly.
 class FSHandler(FileSystemEventHandler):
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, delete_removed_records: bool = False):
         """
         The function initializes an object with a configuration and file cache.
 
@@ -168,6 +171,7 @@ class FSHandler(FileSystemEventHandler):
         """
         initialize_file_cache(config)
         self.config = config
+        self.delete_removed_records = delete_removed_records
         self.cache_lock = threading.Lock()
         super().__init__()
 
@@ -227,6 +231,7 @@ class FSHandler(FileSystemEventHandler):
                         config=self.config,
                         event=event,
                         previous_row_hashes=previous_row_hashes,
+                        delete_removed_records=self.delete_removed_records,
                     )
                     if row_hashes is not None:
                         update_file_cache_entry(
@@ -265,7 +270,7 @@ class FSHandler(FileSystemEventHandler):
         self.process_event(event=FileCreatedEvent(event.dest_path))
 
 
-def start_sync(config: Config) -> None:
+def start_sync(config: Config, delete_removed_records: bool = False) -> None:
     """
     The function `start_sync` sets up a file system event handler to monitor a directory for changes and
     runs indefinitely until interrupted by a keyboard interrupt.
@@ -277,7 +282,12 @@ def start_sync(config: Config) -> None:
     :type config: Config
     """
     global _observer
-    event_handler = FSHandler(config)
+    if delete_removed_records and not config.dataset_record_id_column.strip():
+        raise ValueError(
+            "--delete-removed-records requires dataset_record_id_column to be set "
+            "to a stable unique column"
+        )
+    event_handler = FSHandler(config, delete_removed_records=delete_removed_records)
     # Polling works on network and mounted filesystems that do not reliably
     # forward native inotify/FSEvents notifications (common with NAS mounts).
     observer = PollingObserver(timeout=1)
@@ -337,13 +347,30 @@ def main():
     parser.add_argument(
         "-v", "--version", required=False, action="store_true", help="Show version"
     )
+    parser.add_argument(
+        "--delete-removed-records",
+        action="store_true",
+        help="Delete Elasticsearch documents when their stable-ID rows are removed from a dataset file",
+    )
+    parser.add_argument(
+        "--reset-cache",
+        action="store_true",
+        help="Clear local sync state before startup; all current rows will be indexed again",
+    )
 
     args = parser.parse_args()
+    if args.reset_cache and args.delete_removed_records:
+        parser.error("--reset-cache cannot be combined with --delete-removed-records")
     if args.version:
         print(f"fs2elastic: {get_version()}")
         return
     else:
         config = get_config(args.config) if args.config else get_config()
+        if args.delete_removed_records and not config.dataset_record_id_column.strip():
+            parser.error(
+                "--delete-removed-records requires dataset_record_id_column to be set "
+                "to a stable unique column in the config"
+            )
         try:
             init_logger(
                 log_file_path=config.log_file_path,
@@ -356,7 +383,12 @@ def main():
                 logging.info(es_client.info())
             finally:
                 es_client.close()
-            start_sync(config)
+            if args.reset_cache:
+                reset_file_cache(config)
+                logging.warning(
+                    "Local sync cache was reset; current dataset rows will be indexed again"
+                )
+            start_sync(config, delete_removed_records=args.delete_removed_records)
         except Exception as e:
             logging.error(f"Error connecting to the remote host: {e}")
             raise SystemExit(1) from e

@@ -88,6 +88,18 @@ def initialize_file_cache(config: Config) -> None:
         connection.close()
 
 
+def reset_file_cache(config: Config) -> None:
+    """Forget all local sync state so the next scan upserts every current row."""
+    initialize_file_cache(config)
+    connection = sqlite3.connect(_file_cache_db_path(config), timeout=30)
+    try:
+        with connection:
+            connection.execute("DELETE FROM row_hashes")
+            connection.execute("DELETE FROM file_state")
+    finally:
+        connection.close()
+
+
 def get_file_cache_entry(config: Config, file_path: str) -> dict[str, Any] | None:
     connection = sqlite3.connect(_file_cache_db_path(config), timeout=30)
     try:
