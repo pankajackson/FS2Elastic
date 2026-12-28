@@ -1,4 +1,5 @@
 from elasticsearch import Elasticsearch, helpers
+from elasticsearch.helpers import BulkIndexError
 from fs2elastic.typings import Config
 import time
 
@@ -55,6 +56,33 @@ def put_es_bulk(
             else:
                 helpers.bulk(client=client, actions=actions)
             return attempt - 1
+        except BulkIndexError as error:
+            # BulkIndexError means Elasticsearch received the request but
+            # rejected one or more individual documents. Replaying the same
+            # documents cannot fix mapping or validation errors, so surface
+            # the item-level reasons immediately instead of retrying the batch.
+            details = []
+            for item in error.errors[:10]:
+                operation, result = next(iter(item.items()))
+                reason = result.get("error", {})
+                if isinstance(reason, dict):
+                    reason_text = reason.get("reason") or str(reason)
+                    error_type = reason.get("type")
+                    if error_type:
+                        reason_text = f"{error_type}: {reason_text}"
+                else:
+                    reason_text = str(reason)
+                details.append(
+                    f"operation={operation} id={result.get('_id')} "
+                    f"status={result.get('status')} reason={reason_text}"
+                )
+            remaining = len(error.errors) - len(details)
+            summary = "; ".join(details)
+            if remaining:
+                summary += f"; and {remaining} more rejected document(s)"
+            raise RuntimeError(
+                f"Elasticsearch rejected {len(error.errors)} bulk document(s): {summary}"
+            ) from error
         except Exception as error:
             last_error = error
         finally:

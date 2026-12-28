@@ -191,6 +191,10 @@ class DatasetProcessor:
                 raise ValueError(f"Unsupported file type: {os.path.splitext(self.source_file)[-1]}")
         df.columns = df.columns.str.strip()
         df = df.fillna("")
+        # pandas keeps IEEE infinity as a float, but Elasticsearch's JSON
+        # parser rejects the non-standard Infinity/-Infinity tokens. Treat
+        # these values like missing cells before hashing and indexing rows.
+        df = df.replace([float("inf"), float("-inf")], "")
         id_column = self.record_id_column
         if id_column:
             if id_column not in df.columns:
