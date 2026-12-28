@@ -17,7 +17,7 @@ pip install fs2elastic
 
 ## Configuration
 
-On first run, FS2Elastic creates `~/.fs2elastic/fs2elastic.conf` with default settings. Edit it to set the dataset directory and Elasticsearch credentials before starting the sync.
+On first run, FS2Elastic creates `~/.fs2elastic/fs2elastic.conf` with default settings and then continues starting the sync. Set `dataset_source_dir` and the Elasticsearch connection settings before relying on the sync. If Elasticsearch is unavailable or the defaults do not match your cluster, startup will fail; edit the generated config and run `fs2elastic` again.
 
 - The configured directory is scanned at startup and watched for new or changed supported files.
 - Environment variables named `FS2ES_` followed by the uppercase setting name override file values (for example, `FS2ES_ES_PASSWORD`).
@@ -72,9 +72,9 @@ log_backup_count = 5
 - `dataset_threads_per_worker` is the maximum number of chunks uploaded concurrently by each process.
 - `dataset_max_workers` is the maximum number of processes running concurrently. Each process handles one process batch of up to `dataset_threads_per_worker` chunks; additional process batches wait for a process to become available.
 
-For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 processes, FS2Elastic creates 177 chunks, groups them into 36 process batches, and runs at most 2 process batches at once. That allows up to 10 chunk uploads at a time, across 18 process waves.
+For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 processes, FS2Elastic creates 177 chunks and groups them into 36 process batches. It runs at most 2 process batches at once, allowing up to 10 chunk uploads concurrently. The batches run in 18 waves: 17 full waves and one final wave with 2 batches.
 
-When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Only those documents get a new `@timestamp` and `fs2e_meta.modified_at`; unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set it to a stable unique column such as `customer_id` to avoid that. Choose this ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletion from Elasticsearch is disabled by default and can be enabled with `--delete-removed-records`.
+When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Updated documents receive a new `@timestamp`; `fs2e_meta.modified_at` is the source file's modification time. Unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty and no per-file mapping matches, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set a stable unique ID column to avoid that. Choose the ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletion from Elasticsearch is disabled by default and can be enabled with `--delete-removed-records`.
 
 The row cache is stored in `~/.fs2elastic/file_cache.sqlite3`. Existing `file_cache.json` data is imported automatically on first startup.
 
@@ -105,7 +105,7 @@ To clear the local cache and re-index all rows currently present in the configur
 fs2elastic --reset-cache
 ```
 
-This does not delete Elasticsearch documents for rows missing from source files. It cannot be combined with `--delete-removed-records`, because resetting removes the prior row IDs needed to identify those deletions.
+This clears only the local SQLite sync cache. FS2Elastic then treats current rows as needing indexing again; Elasticsearch documents for rows that are no longer in the files are not deleted. It cannot be combined with `--delete-removed-records`, because resetting removes the prior row IDs needed to identify those deletions.
 
 #### Help
 
@@ -121,23 +121,25 @@ fs2elastic -v
 
 ### Use as a system service
 
-`NOTE: Required sudo permission`
+The example below runs FS2Elastic as the dedicated `fs2elastic` user. Create the config and set its `app_home` and `log_file_path` to paths that user can write. Avoid putting persistent cache or log data under `/tmp`, which may be cleared at reboot.
 
 ```bash
-# install Package
-sudo pip install fs2elastic
+# Install the package for the service user
+sudo python3 -m pip install fs2elastic
 ```
 
 ```bash
-# Create fs2elastic home directory somewhere. for eg /tmp/fs2elastic/
-mkdir /tmp/fs2elastic/
+# Create the service user's data directory
+sudo install -d -o fs2elastic -g fs2elastic /var/lib/fs2elastic
+sudo install -d -o fs2elastic -g fs2elastic /var/log/fs2elastic
+sudo install -d -o root -g fs2elastic -m 0750 /etc/fs2elastic
 ```
 
 ```bash
-# create config file at /tmp/fs2elastic/fs2elastic.conf inside fs2elastic home directory created above
+# Create /etc/fs2elastic/fs2elastic.conf and set app_home and log_file_path
 [AppConfig]
-app_home = "/home/john/.fs2elastic"
-app_config_file_path = "/home/john/.fs2elastic/fs2elastic.conf"
+app_home = "/var/lib/fs2elastic"
+app_config_file_path = "/etc/fs2elastic/fs2elastic.conf"
 
 [DatasetConfig]
 dataset_source_dir = "/home/john/csv_data_set"
@@ -158,7 +160,7 @@ es_ssl_ca = ""
 es_verify_certs = false
 
 [LogConfig]
-log_file_path = "/home/john/.fs2elastic/fs2elastic.log"
+log_file_path = "/var/log/fs2elastic/fs2elastic.log"
 log_max_size = 10485760
 log_backup_count = 5
 
@@ -166,16 +168,16 @@ log_backup_count = 5
 ```
 
 ```bash
-# create service file at /etc/systemd/system/fs2elastic.service  with following content
+# Create the service file at /etc/systemd/system/fs2elastic.service:
 
 [Unit]
 Description=FS2Elastic Service
 After=network.target
 
 [Service]
-User=root
-Group=root
-ExecStart=/usr/bin/fs2elastic -c /tmp/fs2elastic/fs2elastic.conf
+User=fs2elastic
+Group=fs2elastic
+ExecStart=/usr/local/bin/fs2elastic -c /etc/fs2elastic/fs2elastic.conf
 Restart=always
 
 [Install]
@@ -203,8 +205,8 @@ sudo systemctl status fs2elastic
 ```
 
 ```bash
-# check logs (path configured by log_file_path)
-sudo tail -f /home/john/.fs2elastic/fs2elastic.log
+# Check logs (use the path configured by log_file_path)
+sudo tail -f /var/log/fs2elastic/fs2elastic.log
 ```
 
 ```bash
