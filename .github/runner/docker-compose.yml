@@ -1,0 +1,15 @@
+services:
+  runner-FS2Elastic:
+    image: github-runner-docker-local:latest
+    build:
+      context: .
+      args:
+        RUNNER_VERSION: ${RUNNER_VERSION:-2.329.0}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    # environment:
+    #   GH_TOKEN: ${GH_TOKEN}
+    #   GH_OWNER: ${GH_OWNER}
+    #   GH_REPOSITORY: ${GH_REPOSITORY}
+    env_file:
+      - ./.env
