@@ -32,6 +32,7 @@ app_config_file_path = "/home/john/.fs2elastic/fs2elastic.conf"
 [DatasetConfig]
 dataset_source_dir = "/home/john/csv_data_set"
 dataset_supported_file_extensions = [ "csv", "xlsx", "xls", "json"]
+dataset_record_id_column = ""
 dataset_max_workers = 1
 dataset_threads_per_worker = 10
 dataset_chunk_size = 200
@@ -55,10 +56,13 @@ log_backup_count = 5
 ### Dataset processing settings
 
 - `dataset_chunk_size` is the number of rows in one Elasticsearch bulk upload.
+- `dataset_record_id_column` optionally names a unique column used to identify rows across edits, inserts, and reordering. Leave it empty to use the row position as the ID.
 - `dataset_threads_per_worker` is the maximum number of chunks uploaded concurrently by each process.
 - `dataset_max_workers` is the maximum number of processes running concurrently. Each process handles one process batch of up to `dataset_threads_per_worker` chunks; additional process batches wait for a process to become available.
 
 For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 processes, FS2Elastic creates 177 chunks, groups them into 36 process batches, and runs at most 2 process batches at once. That allows up to 10 chunk uploads at a time, across 18 process waves.
+
+When a watched file changes, FS2Elastic compares row-content hashes and uploads only rows whose content changed. Only those documents get a new `@timestamp` and `fs2e_meta.modified_at`; unchanged documents keep their stored metadata. If you leave `dataset_record_id_column` empty, row positions act as IDs, so inserting, deleting, or reordering rows can make other rows appear changed. Set it to a stable unique column such as `customer_id` to avoid that. Choose this ID strategy before the first sync: changing it later can create duplicate documents under the new IDs. Row deletions do not currently delete the corresponding Elasticsearch documents.
 
 ## Usage
 
@@ -110,6 +114,7 @@ app_config_file_path = "/home/john/.fs2elastic/fs2elastic.conf"
 [DatasetConfig]
 dataset_source_dir = "/home/john/csv_data_set"
 dataset_supported_file_extensions = [ "csv", "xlsx", "xls", "json"]
+dataset_record_id_column = ""
 dataset_max_workers = 1
 dataset_threads_per_worker = 10
 dataset_chunk_size = 200

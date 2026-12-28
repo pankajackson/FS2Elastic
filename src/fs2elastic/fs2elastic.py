@@ -106,7 +106,11 @@ def is_file_extensions_supported(
     return False
 
 
-def process_event(config: Config, event: FileSystemEvent) -> bool:
+def process_event(
+    config: Config,
+    event: FileSystemEvent,
+    previous_row_hashes: dict[str, str] | None = None,
+) -> dict[str, str] | None:
     """
     The function `process_event` processes a file system event by syncing data to Elasticsearch and
     logging the process.
@@ -121,30 +125,35 @@ def process_event(config: Config, event: FileSystemEvent) -> bool:
     file to Elasticsearch. The function generates a unique event ID using `uuid.uuid4().hex`, creates a
     `
     :type event: FileSystemEvent
-    :return: The function `process_event` is returning a boolean value - `True` if the event processing
-    is successful and `False` if an exception occurs during processing.
+    :return: The row hashes after a successful sync, or `None` when processing fails.
     """
     event_id = uuid.uuid4().hex
     try:
         ds_processor = DatasetProcessor(
-            source_file=event.src_path, config=config, event_id=event_id
+            source_file=event.src_path,
+            config=config,
+            event_id=event_id,
+            previous_row_hashes=previous_row_hashes,
         )
         logging.info(f"SYNC_STARTED: {event_id} {event.src_path}.")
         start_time = datetime.datetime.now()
-        ds_processor.es_sync()
+        row_hashes = ds_processor.es_sync()
         end_time = datetime.datetime.now()
         total_time = end_time - start_time
         logging.info(
             f"SYNC_FINISHED: {event_id} [duration: {total_time}] {event.src_path}."
         )
-        return True
+        return row_hashes
     except Exception as e:
         logging.exception(f"SYNC_FAILED: {event_id} {event.src_path}: {e}")
-        return False
+        return None
 
 
 def get_or_update_file_cache(
-    config: Config, event: FileSystemEvent | None = None, file_hash: str | None = None
+    config: Config,
+    event: FileSystemEvent | None = None,
+    file_hash: str | None = None,
+    row_hashes: dict[str, str] | None = None,
 ):
     """
     The function `get_or_update_file_cache` creates or updates a file cache stored in a JSON file based
@@ -178,10 +187,13 @@ def get_or_update_file_cache(
         if file_hash is None:
             with open(event.src_path, "rb") as source:
                 file_hash = hashlib.sha256(source.read()).hexdigest()
-        file_cache[event.src_path] = file_hash
+        file_cache[event.src_path] = {
+            "file_hash": file_hash,
+            "row_hashes": row_hashes or {},
+        }
         temporary_path = f"{file_cache_path}.tmp"
         with open(temporary_path, "w", encoding="utf-8") as f:
-            json.dump(file_cache, f, indent=4)
+            json.dump(file_cache, f, separators=(",", ":"))
         os.replace(temporary_path, file_cache_path)
     return file_cache
 
@@ -227,12 +239,53 @@ class FSHandler(FileSystemEventHandler):
                 with open(event.src_path, "rb") as source:
                     file_hash = hashlib.sha256(source.read()).hexdigest()
                 with self.cache_lock:
-                    if self.file_cache.get(event.src_path) == file_hash:
+                    entry = self.file_cache.get(event.src_path)
+                    if isinstance(entry, dict):
+                        cached_file_hash = entry.get("file_hash")
+                        previous_row_hashes = entry.get("row_hashes", {})
+                        row_cache_valid = isinstance(previous_row_hashes, dict)
+                    else:
+                        # Older cache versions stored only a whole-file hash.
+                        # Row-level hashes are initialized below when needed.
+                        cached_file_hash = entry
+                        previous_row_hashes = {}
+                        row_cache_valid = False
+                    if not isinstance(previous_row_hashes, dict):
+                        previous_row_hashes = {}
+                    if (
+                        row_cache_valid
+                        and cached_file_hash == file_hash
+                    ):
                         logging.info(f"Skipping unchanged file {event.src_path}")
                         return
-                    if process_event(config=self.config, event=event):
+                    if isinstance(entry, str) and cached_file_hash == file_hash:
+                        # Upgrade the legacy whole-file cache without re-uploading
+                        # content already synced by the previous cache version.
+                        processor = DatasetProcessor(
+                            source_file=event.src_path,
+                            config=self.config,
+                            event_id=uuid.uuid4().hex,
+                        )
+                        row_hashes = processor.current_row_hashes()
                         self.file_cache = get_or_update_file_cache(
-                            config=self.config, event=event, file_hash=file_hash
+                            config=self.config,
+                            event=event,
+                            file_hash=file_hash,
+                            row_hashes=row_hashes,
+                        )
+                        logging.info(f"Initialized row cache for {event.src_path}")
+                        return
+                    row_hashes = process_event(
+                        config=self.config,
+                        event=event,
+                        previous_row_hashes=previous_row_hashes,
+                    )
+                    if row_hashes is not None:
+                        self.file_cache = get_or_update_file_cache(
+                            config=self.config,
+                            event=event,
+                            file_hash=file_hash,
+                            row_hashes=row_hashes,
                         )
             except FileNotFoundError:
                 # Editors often emit an event after replacing or removing a file.

@@ -1,8 +1,11 @@
 import hashlib
+import json
 import logging
 import multiprocessing
+import numbers
 import os
 import re
+from decimal import Decimal, InvalidOperation
 from concurrent.futures import (
     FIRST_COMPLETED,
     ProcessPoolExecutor,
@@ -30,6 +33,42 @@ def _record_to_action(record: dict[str, Any], meta: dict[str, Any]) -> dict[str,
             "@timestamp": datetime.now(tz=pytz.UTC),
         },
     }
+
+
+def _hash_records(records: list[dict[str, Any]]) -> dict[str, str]:
+    return {
+        record["record_id"]: hashlib.sha256(
+            json.dumps(
+                {key: _normalize_hash_value(value) for key, value in record.items()},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                default=str,
+            ).encode("utf-8")
+        ).hexdigest()
+        for record in records
+    }
+
+
+def _normalize_hash_value(value: Any) -> Any:
+    # CSV inference can change an entire column from ints to strings when one
+    # cell changes. Canonicalize scalar numbers so unchanged rows keep a stable hash.
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, numbers.Integral):
+        return str(int(value))
+    if isinstance(value, numbers.Real):
+        try:
+            return format(Decimal(str(value)).normalize(), "f")
+        except InvalidOperation:
+            return str(value)
+    if isinstance(value, dict):
+        return {str(key): _normalize_hash_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_normalize_hash_value(item) for item in value]
+    if value is None:
+        return ""
+    return str(value)
 
 
 def _process_chunk(
@@ -65,10 +104,18 @@ def _process_batch(
 
 
 class DatasetProcessor:
-    def __init__(self, source_file: str, config: Config, event_id: str) -> None:
+    def __init__(
+        self,
+        source_file: str,
+        config: Config,
+        event_id: str,
+        previous_row_hashes: dict[str, str] | None = None,
+    ) -> None:
         self.source_file = source_file
         self.config = config
         self.event_id = event_id
+        self.previous_row_hashes = previous_row_hashes or {}
+        self.row_hashes: dict[str, str] = {}
         self.meta = {
             "created_at": datetime.fromtimestamp(os.path.getctime(source_file), tz=pytz.UTC),
             "modified_at": datetime.fromtimestamp(os.path.getmtime(source_file), tz=pytz.UTC),
@@ -98,7 +145,18 @@ class DatasetProcessor:
                 raise ValueError(f"Unsupported file type: {os.path.splitext(self.source_file)[-1]}")
         df.columns = df.columns.str.strip()
         df = df.fillna("")
-        df["record_id"] = df.index.astype(str)
+        id_column = self.config.dataset_record_id_column.strip()
+        if id_column:
+            if id_column not in df.columns:
+                raise ValueError(f"Configured row ID column {id_column!r} was not found")
+            ids = df[id_column].astype(str)
+            if ids.str.strip().eq("").any():
+                raise ValueError(f"Configured row ID column {id_column!r} contains empty values")
+            if ids.duplicated().any():
+                raise ValueError(f"Configured row ID column {id_column!r} must be unique")
+            df["record_id"] = ids
+        else:
+            df["record_id"] = df.index.astype(str)
         return df
 
     def record_to_es_bulk_action(self, record: dict[str, Any]) -> dict[str, Any]:
@@ -115,6 +173,9 @@ class DatasetProcessor:
         ]
         return put_es_bulk(self.config, actions, es_client=es_client)
 
+    def current_row_hashes(self) -> dict[str, str]:
+        return _hash_records(self.df().to_dict(orient="records"))
+
     def process_batch(self, data_frame_batch: pd.DataFrame, batch_id: int) -> None:
         records = data_frame_batch.to_dict(orient="records")
         chunks = [
@@ -129,16 +190,27 @@ class DatasetProcessor:
                 batch_id,
             )
 
-    def process_dataframe(self) -> None:
+    def process_dataframe(self) -> dict[str, str]:
         data_frame = self.df()
+        records = data_frame.to_dict(orient="records")
+        self.row_hashes = _hash_records(records)
+        changed_records = [
+            record
+            for record in records
+            if self.previous_row_hashes.get(record["record_id"])
+            != self.row_hashes[record["record_id"]]
+        ]
         if data_frame.empty:
             logging.info("%s: Dataset is empty; nothing to sync", self.event_id)
-            return
+            return self.row_hashes
 
-        records = data_frame.to_dict(orient="records")
+        if not changed_records:
+            logging.info("%s: File changed but no row content changed", self.event_id)
+            return self.row_hashes
+
         chunks = [
-            records[start : start + self.config.dataset_chunk_size]
-            for start in range(0, len(records), self.config.dataset_chunk_size)
+            changed_records[start : start + self.config.dataset_chunk_size]
+            for start in range(0, len(changed_records), self.config.dataset_chunk_size)
         ]
         process_batches = [
             chunks[start : start + self.config.dataset_threads_per_worker]
@@ -146,8 +218,9 @@ class DatasetProcessor:
         ]
         process_count = min(self.config.dataset_max_workers, len(process_batches))
         logging.info(
-            "%s: Syncing %s records as %s chunk(s) across %s process batch(es); up to %s process(es) and %s thread(s) per process (%s concurrent chunk(s))",
+            "%s: Syncing %s changed row(s) out of %s as %s chunk(s) across %s process batch(es); up to %s process(es) and %s thread(s) per process (%s concurrent chunk(s))",
             self.event_id,
+            len(changed_records),
             len(records),
             len(chunks),
             len(process_batches),
@@ -206,6 +279,7 @@ class DatasetProcessor:
                 for future in pending:
                     future.cancel()
                 raise
+        return self.row_hashes
 
-    def es_sync(self) -> None:
-        self.process_dataframe()
+    def es_sync(self) -> dict[str, str]:
+        return self.process_dataframe()
