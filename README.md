@@ -52,6 +52,14 @@ log_max_size = 10485760
 log_backup_count = 5
 ```
 
+### Dataset processing settings
+
+- `dataset_chunk_size` is the number of rows in one Elasticsearch bulk upload.
+- `dataset_threads_per_worker` is the maximum number of chunks uploaded concurrently by each process.
+- `dataset_max_workers` is the maximum number of processes running concurrently. Each process handles one process batch of up to `dataset_threads_per_worker` chunks; additional process batches wait for a process to become available.
+
+For example, with 8,807 rows, chunk size 50, 5 threads per process, and 2 processes, FS2Elastic creates 177 chunks, groups them into 36 process batches, and runs at most 2 process batches at once. That allows up to 10 chunk uploads at a time, across 18 process waves.
+
 ## Usage
 
 ### With the default config file

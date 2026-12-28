@@ -1,10 +1,8 @@
 import hashlib
 import logging
-import math
 import multiprocessing
 import os
 import re
-import time
 from concurrent.futures import (
     FIRST_COMPLETED,
     ProcessPoolExecutor,
@@ -47,36 +45,21 @@ def _process_chunk(
 def _process_batch(
     config: Config,
     meta: dict[str, Any],
-    records: list[dict[str, Any]],
+    chunks: list[list[dict[str, Any]]],
     batch_id: int,
 ) -> int:
-    """Process one process-level batch, parallelizing its ES bulk chunks by thread."""
+    """Process up to one chunk per thread in this process-level batch."""
     es_client = get_es_connection(config)
     try:
         with ThreadPoolExecutor(
             max_workers=config.dataset_threads_per_worker,
             thread_name_prefix=f"fs2elastic-batch-{batch_id}",
         ) as executor:
-            chunks = (
-                records[start : start + config.dataset_chunk_size]
-                for start in range(0, len(records), config.dataset_chunk_size)
-            )
-            pending = set()
-            for _ in range(config.dataset_threads_per_worker):
-                chunk = next(chunks, None)
-                if chunk is None:
-                    break
-                pending.add(executor.submit(_process_chunk, config, meta, chunk, es_client))
-
-            retry_count = 0
-            while pending:
-                completed, pending = wait(pending, return_when=FIRST_COMPLETED)
-                for future in completed:
-                    retry_count += future.result()
-                    chunk = next(chunks, None)
-                    if chunk is not None:
-                        pending.add(executor.submit(_process_chunk, config, meta, chunk, es_client))
-            return retry_count
+            futures = [
+                executor.submit(_process_chunk, config, meta, chunk, es_client)
+                for chunk in chunks
+            ]
+            return sum(future.result() for future in as_completed(futures))
     finally:
         es_client.close()
 
@@ -134,7 +117,17 @@ class DatasetProcessor:
 
     def process_batch(self, data_frame_batch: pd.DataFrame, batch_id: int) -> None:
         records = data_frame_batch.to_dict(orient="records")
-        _process_batch(self.config, self.meta, records, batch_id)
+        chunks = [
+            records[start : start + self.config.dataset_chunk_size]
+            for start in range(0, len(records), self.config.dataset_chunk_size)
+        ]
+        for offset in range(0, len(chunks), self.config.dataset_threads_per_worker):
+            _process_batch(
+                self.config,
+                self.meta,
+                chunks[offset : offset + self.config.dataset_threads_per_worker],
+                batch_id,
+            )
 
     def process_dataframe(self) -> None:
         data_frame = self.df()
@@ -143,52 +136,74 @@ class DatasetProcessor:
             return
 
         records = data_frame.to_dict(orient="records")
-        chunk_count = math.ceil(len(records) / self.config.dataset_chunk_size)
-        batch_count = min(self.config.dataset_max_workers, chunk_count)
+        chunks = [
+            records[start : start + self.config.dataset_chunk_size]
+            for start in range(0, len(records), self.config.dataset_chunk_size)
+        ]
+        process_batches = [
+            chunks[start : start + self.config.dataset_threads_per_worker]
+            for start in range(0, len(chunks), self.config.dataset_threads_per_worker)
+        ]
+        process_count = min(self.config.dataset_max_workers, len(process_batches))
         logging.info(
-            "%s: Syncing %s records in %s process batch(es), up to %s thread(s) per batch",
+            "%s: Syncing %s records as %s chunk(s) across %s process batch(es); up to %s process(es) and %s thread(s) per process (%s concurrent chunk(s))",
             self.event_id,
             len(records),
-            batch_count,
+            len(chunks),
+            len(process_batches),
+            process_count,
             self.config.dataset_threads_per_worker,
+            process_count * self.config.dataset_threads_per_worker,
         )
 
-        base_batch_size, remainder = divmod(len(records), batch_count)
-        batches = []
-        start = 0
-        for batch_id in range(batch_count):
-            batch_size = base_batch_size + (1 if batch_id < remainder else 0)
-            batches.append(records[start : start + batch_size])
-            start += batch_size
-
         with ProcessPoolExecutor(
-            max_workers=batch_count,
+            max_workers=process_count,
             mp_context=multiprocessing.get_context("spawn"),
         ) as executor:
-            futures = {
-                executor.submit(_process_batch, self.config, self.meta, batch, batch_id): batch_id
-                for batch_id, batch in enumerate(batches)
-            }
+            next_batch_id = 0
+            pending = {}
+            while next_batch_id < min(process_count, len(process_batches)):
+                pending[executor.submit(
+                    _process_batch,
+                    self.config,
+                    self.meta,
+                    process_batches[next_batch_id],
+                    next_batch_id,
+                )] = next_batch_id
+                next_batch_id += 1
+
             try:
-                for future in as_completed(futures):
-                    batch_id = futures[future]
-                    try:
-                        retry_count = future.result()
-                        if retry_count:
-                            logging.warning(
-                                "%s: Process batch %s completed with %s bulk retry(s)",
-                                self.event_id,
-                                batch_id,
-                                retry_count,
-                            )
-                    except Exception as error:
-                        for pending in futures:
-                            pending.cancel()
-                        raise RuntimeError(
-                            f"{self.event_id}: Process batch {batch_id} failed"
-                        ) from error
+                while pending:
+                    completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in completed:
+                        batch_id = pending.pop(future)
+                        try:
+                            retry_count = future.result()
+                            if retry_count:
+                                logging.warning(
+                                    "%s: Process batch %s completed with %s bulk retry(s)",
+                                    self.event_id,
+                                    batch_id,
+                                    retry_count,
+                                )
+                        except Exception as error:
+                            for queued in pending:
+                                queued.cancel()
+                            raise RuntimeError(
+                                f"{self.event_id}: Process batch {batch_id} failed"
+                            ) from error
+
+                        if next_batch_id < len(process_batches):
+                            pending[executor.submit(
+                                _process_batch,
+                                self.config,
+                                self.meta,
+                                process_batches[next_batch_id],
+                                next_batch_id,
+                            )] = next_batch_id
+                            next_batch_id += 1
             except KeyboardInterrupt:
-                for future in futures:
+                for future in pending:
                     future.cancel()
                 raise
 
