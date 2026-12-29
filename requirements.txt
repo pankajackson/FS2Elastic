@@ -1,3 +1,10 @@
-twine
+elasticsearch>=8
 build
+openpyxl
+pandas
+pydantic>=2
+pytz
 toml
+twine
+watchdog
+xlrd

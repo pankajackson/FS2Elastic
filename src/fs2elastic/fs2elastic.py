@@ -1,21 +1,28 @@
 import os
 import pathlib
 import hashlib
+import threading
 import time
-import json
-import fnmatch
 import uuid
 import logging
 import datetime
 from logging.handlers import RotatingFileHandler
-from watchdog.observers import Observer
-from watchdog.events import FileSystemEventHandler, FileSystemEvent
+from watchdog.observers.polling import PollingObserver
+from watchdog.events import FileSystemEventHandler, FileSystemEvent, FileCreatedEvent
 import argparse
-import pkg_resources
+from importlib.metadata import version as pkg_version
 from fs2elastic.confbuilder import get_config
+from fs2elastic.cache_handler import (
+    get_file_cache_entry,
+    initialize_file_cache,
+    reset_file_cache,
+    update_file_cache_entry,
+)
 from fs2elastic.dataset_processor import DatasetProcessor
 from fs2elastic.es_handler import get_es_connection
 from fs2elastic.typings import Config
+
+_observer: PollingObserver | None = None
 
 
 def get_version() -> str:
@@ -24,7 +31,10 @@ def get_version() -> str:
     :return: The `get_version` function is returning the version of the package "fs2elastic" using
     `pkg_resources.get_distribution("fs2elastic").version`.
     """
-    return pkg_resources.get_distribution("fs2elastic").version
+    try:
+        return pkg_version("fs2elastic")
+    except Exception:
+        return "unknown"
 
 
 # Configure logging
@@ -47,8 +57,12 @@ def init_logger(log_file_path: str, log_max_size: int, log_backup_count: int):
     the `log_backup
     :type log_backup_count: int
     """
+    os.makedirs(os.path.dirname(os.path.abspath(log_file_path)), exist_ok=True)
     logger = logging.getLogger("")
     logger.setLevel(logging.INFO)
+    for handler in logger.handlers:
+        if isinstance(handler, RotatingFileHandler) and handler.baseFilename == os.path.abspath(log_file_path):
+            return
     file_handler = RotatingFileHandler(
         log_file_path, maxBytes=log_max_size, backupCount=log_backup_count
     )
@@ -82,14 +96,28 @@ def is_file_extensions_supported(
     does not match any of the supported extensions.
     """
     """Check if the file matches any supported extensions."""
-    path = pathlib.PurePosixPath(path).relative_to(source_dir)
+    try:
+        candidate = pathlib.Path(path).resolve()
+        root = pathlib.Path(source_dir).resolve()
+        candidate.relative_to(root)
+    except (ValueError, OSError):
+        return False
+    if not candidate.is_file():
+        return False
+    suffix = candidate.suffix.lower().lstrip(".")
     for extension in supported_file_extensions:
-        if fnmatch.fnmatch(path, f"*.{extension}"):
+        if suffix == extension.lower().lstrip("."):
             return True
     return False
 
 
-def process_event(config: Config, event: FileSystemEvent) -> bool:
+def process_event(
+    config: Config,
+    event: FileSystemEvent,
+    previous_row_hashes: dict[str, str] | None = None,
+    delete_removed_records: bool = False,
+    created_at: str | None = None,
+) -> dict[str, str] | None:
     """
     The function `process_event` processes a file system event by syncing data to Elasticsearch and
     logging the process.
@@ -104,65 +132,37 @@ def process_event(config: Config, event: FileSystemEvent) -> bool:
     file to Elasticsearch. The function generates a unique event ID using `uuid.uuid4().hex`, creates a
     `
     :type event: FileSystemEvent
-    :return: The function `process_event` is returning a boolean value - `True` if the event processing
-    is successful and `False` if an exception occurs during processing.
+    :return: The row hashes after a successful sync, or `None` when processing fails.
     """
+    event_id = uuid.uuid4().hex
     try:
-        event_id = uuid.uuid4().hex
         ds_processor = DatasetProcessor(
-            source_file=event.src_path, config=config, event_id=event_id
+            source_file=event.src_path,
+            config=config,
+            event_id=event_id,
+            previous_row_hashes=previous_row_hashes,
+            delete_removed_records=delete_removed_records,
+            created_at=created_at,
         )
         logging.info(f"SYNC_STARTED: {event_id} {event.src_path}.")
         start_time = datetime.datetime.now()
-        ds_processor.es_sync()
+        row_hashes = ds_processor.es_sync()
         end_time = datetime.datetime.now()
         total_time = end_time - start_time
         logging.info(
             f"SYNC_FINISHED: {event_id} [duration: {total_time}] {event.src_path}."
         )
-        return True
+        return row_hashes
     except Exception as e:
-        logging.error(f"SYNC_FAILED: {event_id} {event.src_path}.")
-        logging.error(f"An unexpected error occurred: {e}")
-        return False
-
-
-def get_or_update_file_cache(config: Config, event: FileSystemEvent | None = None):
-    """
-    The function `get_or_update_file_cache` creates or updates a file cache stored in a JSON file based
-    on a given event.
-
-    :param config: The `config` parameter is an object that contains configuration settings for the
-    application. It likely includes information such as the application's home directory and other
-    settings needed for the application to run
-    :type config: Config
-    :param event: The `event` parameter in the `get_or_update_file_cache` function is of type
-    `FileSystemEvent | None`. This means it can either be a `FileSystemEvent` object or `None`. The
-    function uses this parameter to update the file cache with the hash of the file referenced by the
-    event
-    :type event: FileSystemEvent | None
-    :return: The function `get_or_update_file_cache` returns the file cache dictionary after updating it
-    with the hash of the file if an event is provided.
-    """
-    file_cache_path = os.path.join(config.app_home, "file_cache.json")
-    if not os.path.exists(file_cache_path):
-        with open(file_cache_path, "w") as f:
-            f.write("{}")
-    with open(file_cache_path, "r") as f:
-        file_cache = json.load(f)
-    if event:
-        file_hash = hashlib.md5(open(event.src_path, "rb").read()).hexdigest()
-        file_cache[event.src_path] = file_hash
-        with open(file_cache_path, "w") as f:
-            json.dump(file_cache, f, indent=4)
-    return file_cache
+        logging.exception(f"SYNC_FAILED: {event_id} {event.src_path}: {e}")
+        return None
 
 
 # The `FSHandler` class is a subclass of `FileSystemEventHandler` that processes file system events
 # for supported file extensions and updates a file cache accordingly.
 class FSHandler(FileSystemEventHandler):
 
-    def __init__(self, config: Config):
+    def __init__(self, config: Config, delete_removed_records: bool = False):
         """
         The function initializes an object with a configuration and file cache.
 
@@ -171,8 +171,10 @@ class FSHandler(FileSystemEventHandler):
         settings or parameters that are needed for the functionality of the class
         :type config: Config
         """
-        self.file_cache = get_or_update_file_cache(config=config)
+        initialize_file_cache(config)
         self.config = config
+        self.delete_removed_records = delete_removed_records
+        self.cache_lock = threading.Lock()
         super().__init__()
 
     def process_event(self, event: FileSystemEvent) -> None:
@@ -194,14 +196,69 @@ class FSHandler(FileSystemEventHandler):
             source_dir=self.config.dataset_source_dir,
             supported_file_extensions=self.config.dataset_supported_file_extensions,
         ):
-            file_hash = hashlib.md5(open(event.src_path, "rb").read()).hexdigest()
-            if self.file_cache.get(event.src_path) == file_hash:
-                logging.info(f"Skipping event for {event.src_path}")
-                return
-            if process_event(config=self.config, event=event):
-                self.file_cache = get_or_update_file_cache(
-                    config=self.config, event=event
-                )
+            try:
+                with open(event.src_path, "rb") as source:
+                    file_hash = hashlib.sha256(source.read()).hexdigest()
+                with self.cache_lock:
+                    entry = get_file_cache_entry(self.config, event.src_path)
+                    if entry is not None:
+                        cached_file_hash = entry.get("file_hash")
+                        previous_row_hashes = entry.get("row_hashes", {})
+                        row_cache_valid = entry.get("row_cache_valid", False)
+                        created_at = entry.get("created_at")
+                    else:
+                        cached_file_hash = None
+                        previous_row_hashes = {}
+                        row_cache_valid = False
+                        created_at = None
+                    if (
+                        row_cache_valid
+                        and cached_file_hash == file_hash
+                    ):
+                        logging.info(f"Skipping unchanged file {event.src_path}")
+                        return
+                    if entry is not None and not row_cache_valid and cached_file_hash == file_hash:
+                        # Upgrade the legacy whole-file cache without re-uploading
+                        # content already synced by the previous cache version.
+                        processor = DatasetProcessor(
+                            source_file=event.src_path,
+                            config=self.config,
+                            event_id=uuid.uuid4().hex,
+                        )
+                        row_hashes = processor.current_row_hashes()
+                        created_at = created_at or datetime.datetime.now(
+                            datetime.timezone.utc
+                        ).isoformat()
+                        update_file_cache_entry(
+                            self.config,
+                            event.src_path,
+                            file_hash,
+                            row_hashes,
+                            created_at=created_at,
+                        )
+                        logging.info(f"Initialized row cache for {event.src_path}")
+                        return
+                    created_at = created_at or datetime.datetime.now(
+                        datetime.timezone.utc
+                    ).isoformat()
+                    row_hashes = process_event(
+                        config=self.config,
+                        event=event,
+                        previous_row_hashes=previous_row_hashes,
+                        delete_removed_records=self.delete_removed_records,
+                        created_at=created_at,
+                    )
+                    if row_hashes is not None:
+                        update_file_cache_entry(
+                            self.config,
+                            event.src_path,
+                            file_hash,
+                            row_hashes,
+                            created_at=created_at,
+                        )
+            except FileNotFoundError:
+                # Editors often emit an event after replacing or removing a file.
+                logging.info(f"File disappeared before it could be synced: {event.src_path}")
 
     def on_created(self, event: FileSystemEvent) -> None:
         """
@@ -225,8 +282,14 @@ class FSHandler(FileSystemEventHandler):
         """
         self.process_event(event=event)
 
+    def on_moved(self, event) -> None:
+        """Editors commonly save by moving a completed temporary file into place."""
+        if event.is_directory:
+            return
+        self.process_event(event=FileCreatedEvent(event.dest_path))
 
-def start_sync(config: Config) -> None:
+
+def start_sync(config: Config, delete_removed_records: bool = False) -> None:
     """
     The function `start_sync` sets up a file system event handler to monitor a directory for changes and
     runs indefinitely until interrupted by a keyboard interrupt.
@@ -237,26 +300,43 @@ def start_sync(config: Config) -> None:
     monitored for changes
     :type config: Config
     """
-    event_handler = FSHandler(config)
-    observer = Observer()
+    global _observer
+    event_handler = FSHandler(config, delete_removed_records=delete_removed_records)
+    # Polling works on network and mounted filesystems that do not reliably
+    # forward native inotify/FSEvents notifications (common with NAS mounts).
+    observer = PollingObserver(timeout=1)
+    _observer = observer
     observer.schedule(event_handler, path=config.dataset_source_dir, recursive=True)
     observer.start()
 
     try:
+        # Watchdog only reports changes after it starts; process existing files at startup.
+        for root, _, filenames in os.walk(config.dataset_source_dir):
+            for filename in filenames:
+                path = os.path.join(root, filename)
+                if is_file_extensions_supported(
+                    path,
+                    config.dataset_source_dir,
+                    config.dataset_supported_file_extensions,
+                ):
+                    event_handler.process_event(FileCreatedEvent(path))
         while True:
             time.sleep(1)
     except KeyboardInterrupt:
+        pass
+    finally:
         observer.stop()
-    observer.join()
+        observer.join()
+        _observer = None
 
 
 def stop_sync():
     """
     The function `stop_sync` creates an observer object, stops it, and then waits for it to finish.
     """
-    observer = Observer()
-    observer.stop()
-    observer.join()
+    if _observer is not None:
+        _observer.stop()
+        _observer.join()
 
 
 def main():
@@ -281,10 +361,23 @@ def main():
     parser.add_argument(
         "-v", "--version", required=False, action="store_true", help="Show version"
     )
+    parser.add_argument(
+        "--delete-removed-records",
+        action="store_true",
+        help="Delete Elasticsearch documents when their stable-ID rows are removed from a dataset file",
+    )
+    parser.add_argument(
+        "--reset-cache",
+        action="store_true",
+        help="Clear local sync state before startup; all current rows will be indexed again",
+    )
 
     args = parser.parse_args()
+    if args.reset_cache and args.delete_removed_records:
+        parser.error("--reset-cache cannot be combined with --delete-removed-records")
     if args.version:
         print(f"fs2elastic: {get_version()}")
+        return
     else:
         config = get_config(args.config) if args.config else get_config()
         try:
@@ -294,11 +387,20 @@ def main():
                 log_backup_count=config.log_backup_count,
             )
 
-            logging.info(get_es_connection(config).info())
-            start_sync(config)
+            es_client = get_es_connection(config)
+            try:
+                logging.info(es_client.info())
+            finally:
+                es_client.close()
+            if args.reset_cache:
+                reset_file_cache(config)
+                logging.warning(
+                    "Local sync cache was reset; current dataset rows will be indexed again"
+                )
+            start_sync(config, delete_removed_records=args.delete_removed_records)
         except Exception as e:
             logging.error(f"Error connecting to the remote host: {e}")
-            raise Exception(f"Error connecting to the remote host: {e}")
+            raise SystemExit(1) from e
 
 
 if __name__ == "__main__":
