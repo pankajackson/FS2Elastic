@@ -6,6 +6,7 @@ import time
 import uuid
 import logging
 import datetime
+import sys
 from logging.handlers import RotatingFileHandler
 from watchdog.observers.polling import PollingObserver
 from watchdog.events import FileSystemEventHandler, FileSystemEvent, FileCreatedEvent
@@ -60,6 +61,13 @@ def init_logger(log_file_path: str, log_max_size: int, log_backup_count: int):
     os.makedirs(os.path.dirname(os.path.abspath(log_file_path)), exist_ok=True)
     logger = logging.getLogger("")
     logger.setLevel(logging.INFO)
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s]: %(message)s")
+    if not any(getattr(handler, "_fs2elastic_console", False) for handler in logger.handlers):
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setLevel(logging.INFO)
+        console_handler.setFormatter(formatter)
+        console_handler._fs2elastic_console = True
+        logger.addHandler(console_handler)
     for handler in logger.handlers:
         if isinstance(handler, RotatingFileHandler) and handler.baseFilename == os.path.abspath(log_file_path):
             return
@@ -67,9 +75,7 @@ def init_logger(log_file_path: str, log_max_size: int, log_backup_count: int):
         log_file_path, maxBytes=log_max_size, backupCount=log_backup_count
     )
     file_handler.setLevel(logging.INFO)
-    file_handler.setFormatter(
-        logging.Formatter("%(asctime)s [%(levelname)s]: %(message)s")
-    )
+    file_handler.setFormatter(formatter)
     # Add rotating file handler to the root logger
     logger.addHandler(file_handler)
 
