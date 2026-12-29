@@ -5,6 +5,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN pip install fs2elastic --break-system-packages
+RUN python -m pip install --no-cache-dir fs2elastic
 
 CMD ["fs2elastic", "-c", "/config/fs2elastic.conf"]
