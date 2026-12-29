@@ -1,0 +1,102 @@
+[
+  {
+    "productId": "P101",
+    "productName": "Wireless Mouse",
+    "category": "Electronics",
+    "brand": "Logitech",
+    "price": 799,
+    "quantity": 45,
+    "availability": "In Stock",
+    "rating": 4.5
+  },
+  {
+    "productId": "P102",
+    "productName": "Mechanical Keyboard",
+    "category": "Electronics",
+    "brand": "Keychron",
+    "price": 5499,
+    "quantity": 20,
+    "availability": "In Stock",
+    "rating": 4.7
+  },
+  {
+    "productId": "P103",
+    "productName": "USB-C Hub",
+    "category": "Accessories",
+    "brand": "Anker",
+    "price": 2999,
+    "quantity": 0,
+    "availability": "Out of Stock",
+    "rating": 4.3
+  },
+  {
+    "productId": "P104",
+    "productName": "Laptop Stand",
+    "category": "Accessories",
+    "brand": "Portronics",
+    "price": 1299,
+    "quantity": 32,
+    "availability": "In Stock",
+    "rating": 4.2
+  },
+  {
+    "productId": "P105",
+    "productName": "Bluetooth Speaker",
+    "category": "Audio",
+    "brand": "JBL",
+    "price": 3999,
+    "quantity": 15,
+    "availability": "In Stock",
+    "rating": 4.6
+  },
+  {
+    "productId": "P106",
+    "productName": "Webcam",
+    "category": "Electronics",
+    "brand": "Logitech",
+    "price": 3299,
+    "quantity": 8,
+    "availability": "Low Stock",
+    "rating": 4.4
+  },
+  {
+    "productId": "P107",
+    "productName": "External SSD",
+    "category": "Storage",
+    "brand": "Samsung",
+    "price": 6999,
+    "quantity": 12,
+    "availability": "In Stock",
+    "rating": 4.8
+  },
+  {
+    "productId": "P108",
+    "productName": "Monitor",
+    "category": "Electronics",
+    "brand": "Dell",
+    "price": 15999,
+    "quantity": 5,
+    "availability": "Low Stock",
+    "rating": 4.6
+  },
+  {
+    "productId": "P109",
+    "productName": "Headphones",
+    "category": "Audio",
+    "brand": "Sony",
+    "price": 4999,
+    "quantity": 0,
+    "availability": "Out of Stock",
+    "rating": 4.5
+  },
+  {
+    "productId": "P110",
+    "productName": "Power Bank",
+    "category": "Accessories",
+    "brand": "Mi",
+    "price": 1799,
+    "quantity": 27,
+    "availability": "In Stock",
+    "rating": 4.3
+  }
+]

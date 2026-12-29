@@ -1,0 +1,18 @@
+services:
+  fs2elastic:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    init: true
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      FS2ES_DATASET_SOURCE_DIR: /datasets
+    volumes:
+      - ./data:/datasets:ro
+      - fs2elastic_home:/var/lib/fs2elastic
+      - ./fs2elastic.conf:/config/fs2elastic.conf:ro
+
+volumes:
+  fs2elastic_home:
