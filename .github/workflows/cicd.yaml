@@ -30,9 +30,6 @@ jobs:
             with open(metadata_file_path,'w') as f:
               toml.dump(pypi_meta, f)
       - name: Build Package
-        run: python -m build
-      - name: Publish package
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_TEST_TOKEN }}
-          repository-url: https://test.pypi.org/legacy/
+        run: rm -rf dist/* && python -m build
+      - name: Publish Package to Test PyPI
+        run: twine upload --repository-url https://test.pypi.org/legacy/ -u __token__ -p ${{ secrets.PYPI_TEST_TOKEN }} dist/*
